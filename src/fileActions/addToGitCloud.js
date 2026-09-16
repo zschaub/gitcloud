@@ -23,6 +23,10 @@ export const addToGitCloudAction = {
 	// hides the action, rather than matching a specific mount type, so a mount
 	// type GitCloud has never heard of is hidden too. The backend check remains
 	// authoritative - a home folder containing a nested mount still passes here.
+	/**
+	 * @param {import('@nextcloud/files').ActionContext} context The nodes the action was invoked on.
+	 * @return {boolean} Whether to show the action for this selection.
+	 */
 	enabled(context) {
 		return context.nodes.every((node) => !node.attributes?.['mount-type'])
 	},
@@ -30,9 +34,15 @@ export const addToGitCloudAction = {
 	// false = never inline, only shows in the "..." / right-click menu
 	inline: () => false,
 
+	/**
+	 * @param {import('@nextcloud/files').ActionContext} context The nodes the action was invoked on.
+	 * @return {Promise<boolean>} Whether anything was actually committed.
+	 */
 	async exec(context) {
 		const paths = context.nodes.map((node) => node.path)
-		const folderPaths = context.nodes.filter((node) => node.type === 'folder').map((node) => node.path)
+		const folderPaths = context.nodes
+			.filter((node) => node.type === 'folder')
+			.map((node) => node.path)
 
 		return new Promise((resolve) => {
 			const mountEl = document.createElement('div')
@@ -45,6 +55,7 @@ export const addToGitCloudAction = {
 					return { open: true }
 				},
 				methods: {
+					/** @param {boolean} value Whether the dialog should stay open. */
 					onUpdateOpen(value) {
 						this.open = value
 						if (!value) {

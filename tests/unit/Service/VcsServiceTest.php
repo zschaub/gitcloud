@@ -261,7 +261,7 @@ final class VcsServiceTest extends TestCase {
 		$mostRecentSnapshot->setId(2);
 
 		$snapshotMapper = $this->createMock(SnapshotMapper::class);
-		$snapshotMapper->method('find')->with(1)->willReturn($targetSnapshot);
+		$snapshotMapper->method('find')->with(1, 'testuser')->willReturn($targetSnapshot);
 		// Chained by file id, like every other snapshot writer in this class, so the
 		// new row hangs off the file's real latest snapshot even if that was recorded
 		// under a different path after a rename.
@@ -323,7 +323,7 @@ final class VcsServiceTest extends TestCase {
 		$mostRecentSnapshot->setId(7);
 
 		$snapshotMapper = $this->createMock(SnapshotMapper::class);
-		$snapshotMapper->method('find')->with(1)->willReturn($targetSnapshot);
+		$snapshotMapper->method('find')->with(1, 'testuser')->willReturn($targetSnapshot);
 		$snapshotMapper->method('findAllForFile')->with('testuser', 'file1.txt')->willReturn([$mostRecentSnapshot]);
 		$snapshotMapper->expects($this->never())->method('findLatestForFileId');
 		$snapshotMapper->expects($this->once())
@@ -352,7 +352,7 @@ final class VcsServiceTest extends TestCase {
 		$snapshot->setCommitHash('abc123');
 
 		$snapshotMapper = $this->createMock(SnapshotMapper::class);
-		$snapshotMapper->method('find')->with(1)->willReturn($snapshot);
+		$snapshotMapper->method('find')->with(1, 'testuser')->willReturn($snapshot);
 		$snapshotMapper->expects($this->never())->method('insert');
 
 		$service = new VcsService($logger, $snapshotMapper, $timeFactory);
@@ -1590,7 +1590,7 @@ final class VcsServiceTest extends TestCase {
 		$targetSnapshot->setFileId(55);
 
 		$snapshotMapper = $this->createMock(SnapshotMapper::class);
-		$snapshotMapper->method('find')->with(1)->willReturn($targetSnapshot);
+		$snapshotMapper->method('find')->with(1, 'testuser')->willReturn($targetSnapshot);
 		$snapshotMapper->method('findLatestForFileId')->willReturn(null);
 		$snapshotMapper->method('insert')->willReturnArgument(0);
 

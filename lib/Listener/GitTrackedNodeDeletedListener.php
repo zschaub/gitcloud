@@ -26,6 +26,8 @@ use Psr\Log\LoggerInterface;
  * @template-implements IEventListener<NodeDeletedEvent>
  */
 class GitTrackedNodeDeletedListener implements IEventListener {
+	use TrackedFolderDescendants;
+
 	public function __construct(
 		private SnapshotMapper $snapshotMapper,
 		private IRootFolder $rootFolder,
@@ -117,67 +119,26 @@ class GitTrackedNodeDeletedListener implements IEventListener {
 	 * single-file delete.
 	 */
 	private function autoCommitDeletedFolderDescendants(Node $node, string $userId): void {
-		try {
-			$nodePath = $node->getPath();
-		} catch (\Throwable $e) {
+		$context = $this->resolveTrackedFolderContext($node, $userId, VcsService::AUTO_COMMIT_DELETE);
+		if ($context === null) {
 			return;
 		}
 
-		try {
-			$userFolder = $this->rootFolder->getUserFolder($userId);
-		} catch (\Throwable $e) {
-			$this->logger->warning(sprintf('Could not resolve user folder for %s while auto-committing a folder delete: %s', $userId, $e->getMessage()));
-			return;
-		}
-
-		$relativeFolderPath = $userFolder->getRelativePath($nodePath);
-		if ($relativeFolderPath === null) {
-			return;
-		}
-		$relativeFolderPath = ltrim($relativeFolderPath, '/');
-		if ($relativeFolderPath === '') {
-			// Never react to the whole storage root being "deleted".
-			return;
-		}
-
-		// Scoped to the deleted path in SQL rather than walking every snapshot the user
-		// has ever recorded: this fallback runs for *every* delete in the instance that
-		// isn't itself a tracked file, so it must stay cheap for the overwhelmingly
-		// common case of an ordinary untracked file, which matches nothing here.
-		$latestSnapshotsByFileId = [];
-		foreach ($this->snapshotMapper->findAllForUserUnderPath($userId, $relativeFolderPath . '/') as $snapshot) {
-			$snapshotFileId = $snapshot->getFileId();
-			if ($snapshotFileId === null || isset($latestSnapshotsByFileId[$snapshotFileId])) {
-				// Ordered newest-first, so the first snapshot seen for a given
-				// file_id is already its latest.
-				continue;
-			}
-			$latestSnapshotsByFileId[$snapshotFileId] = $snapshot;
-		}
-
-		$descendants = [];
-		foreach ($latestSnapshotsByFileId as $descendantFileId => $snapshot) {
-			if ($snapshot->getStatus() === 'deleted') {
-				continue;
-			}
-
-			$descendants[$descendantFileId] = ltrim($snapshot->getFilePath(), '/');
-		}
-
+		$relativeFolderPath = $context['relativeFolderPath'];
+		$descendants = $this->findTrackedDescendants($userId, $relativeFolderPath, VcsService::AUTO_COMMIT_DELETE);
 		if ($descendants === []) {
 			// Either a plain untracked file was deleted (this path prefix matches
 			// nothing) or a folder with no tracked descendants was - nothing to do.
 			return;
 		}
 
-		$repositoryPath = $this->vcsService->resolveRepositoryPath($userFolder);
+		$repositoryPath = $this->resolveRepositoryPathForFolderChange($context['userFolder'], $userId, VcsService::AUTO_COMMIT_DELETE);
 		if ($repositoryPath === false) {
-			$this->logger->warning(sprintf('Could not resolve repository path for %s while auto-committing a folder delete.', $userId));
 			return;
 		}
 
 		foreach ($descendants as $descendantFileId => $descendantPath) {
-			$result = $this->vcsService->autoCommitDelete($repositoryPath, $descendantPath, (int)$descendantFileId, $userId);
+			$result = $this->vcsService->autoCommitDelete($repositoryPath, $descendantPath, $descendantFileId, $userId);
 			if (!$result['success']) {
 				$this->logger->warning(sprintf('Failed to auto-commit deletion for %s (inside deleted folder %s): %s', $descendantPath, $relativeFolderPath, $result['message']));
 			}

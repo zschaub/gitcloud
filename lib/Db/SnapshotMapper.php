@@ -19,15 +19,23 @@ class SnapshotMapper extends QBMapper {
 	}
 
 	/**
+	 * Scoped by user as well as id: a snapshot id is a plain auto-increment, so an
+	 * unscoped lookup is one careless caller away from letting a user address another
+	 * user's history. The single caller today (VcsService::rollbackToSnapshot) also
+	 * checks ownership itself, which is kept as belt-and-braces; this makes the
+	 * mistake impossible to reintroduce from a *new* call site rather than merely
+	 * absent from the existing one.
+	 *
 	 * @throws DoesNotExistException
 	 */
-	public function find(int $id): Snapshot {
+	public function find(int $id, string $userId): Snapshot {
 		$qb = $this->db->getQueryBuilder();
 
 		$select = $qb
 			->select('*')
 			->from($this->getTableName())
-			->where($qb->expr()->eq('id', $qb->createNamedParameter($id, $qb::PARAM_INT)));
+			->where($qb->expr()->eq('id', $qb->createNamedParameter($id, $qb::PARAM_INT)))
+			->andWhere($qb->expr()->eq('user_id', $qb->createNamedParameter($userId)));
 
 		return $this->findEntity($select);
 	}

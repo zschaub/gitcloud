@@ -7,6 +7,7 @@ import axios from '@nextcloud/axios'
 import { generateOcsUrl } from '@nextcloud/router'
 import { extractErrorMessage } from '../utils/ocs'
 import { fileName } from '../utils/path'
+import { useConfirmButtons } from '../composables/useConfirmButtons'
 
 const props = defineProps<{
     open: boolean;
@@ -137,19 +138,14 @@ const buttons = computed(() => {
 	]
 })
 
-const confirmButtons = computed(() => [
-	{
-		label: 'Cancel',
-		variant: 'tertiary' as const,
-		callback: () => cancelPendingConfirmation(),
-	},
-	{
-		label: isConfirming.value ? 'Committing…' : 'Commit',
-		variant: 'primary' as const,
-		disabled: isConfirming.value,
-		callback: confirmCommit,
-	},
-])
+const confirmButtons = useConfirmButtons({
+	label: 'Commit',
+	busyLabel: 'Committing…',
+	variant: 'primary',
+	busy: () => isConfirming.value,
+	onCancel: cancelPendingConfirmation,
+	onConfirm: confirmCommit,
+})
 </script>
 
 <template>

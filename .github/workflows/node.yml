@@ -80,16 +80,17 @@ jobs:
           npm ci
           npm run build --if-present
 
-      - name: Check webpack build changes
-        run: |
-          bash -c "[[ ! \"`git status --porcelain `\" ]] || (echo 'Please recompile and commit the assets, see the section \"Show changes on failure\" for details' && exit 1)"
+      # Covers src/**/*.{ts,vue,js}. The .js files (the Files-app action, where
+      # CommitDialog's props are constructed by hand) were outside tsconfig's include
+      # until 0.2.11, so nothing checked them at all.
+      - name: Type check
+        run: npm run typecheck
 
-      - name: Show changes on failure
-        if: failure()
-        run: |
-          git status
-          git --no-pager diff
-          exit 1 # make it red to grab attention
+      # The org template checks here that the compiled assets committed to the repo
+      # match a fresh build. GitCloud doesn't commit them - /js/ and /css/ are
+      # gitignored (they're built by `npm run build` at install time, see README) -
+      # so that check could never fail, and has been dropped rather than left as a
+      # step that only ever looks green. The build above still has to succeed.
 
   summary:
     permissions:

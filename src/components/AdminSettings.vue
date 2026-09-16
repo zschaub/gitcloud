@@ -10,6 +10,7 @@ import axios from '@nextcloud/axios'
 import { generateOcsUrl } from '@nextcloud/router'
 import { loadState } from '@nextcloud/initial-state'
 import { extractErrorMessage } from '../utils/ocs'
+import { useConfirmButtons } from '../composables/useConfirmButtons'
 
 const maxFileSizeMb = ref<number>(loadState('gitcloud', 'max-file-size-mb', 100))
 const enforcementMode = ref<string>(loadState('gitcloud', 'enforcement-mode', 'block'))
@@ -60,6 +61,10 @@ async function loadGitStatus() {
 
 async function save() {
 	status.value = 'loading'
+	// Cleared so a "Downloaded static git vX" note card from earlier in this page's
+	// life doesn't sit alongside the result of an unrelated settings save.
+	downloadStatus.value = null
+	downloadMessage.value = ''
 	try {
 		const response = await axios.post(generateOcsUrl('apps/gitcloud/admin/settings'), {
 			maxFileSizeMb: maxFileSizeMb.value,
@@ -103,22 +108,16 @@ function cancelUpdateConfirm() {
 async function confirmUpdate() {
 	await downloadStaticGit()
 	showUpdateConfirm.value = false
-	return false
 }
 
-const updateConfirmButtons = computed(() => [
-	{
-		label: 'Cancel',
-		variant: 'tertiary' as const,
-		callback: () => cancelUpdateConfirm(),
-	},
-	{
-		label: downloadStatus.value === 'loading' ? 'Updating…' : 'Update',
-		variant: 'primary' as const,
-		disabled: downloadStatus.value === 'loading',
-		callback: confirmUpdate,
-	},
-])
+const updateConfirmButtons = useConfirmButtons({
+	label: 'Update',
+	busyLabel: 'Updating…',
+	variant: 'primary',
+	busy: () => downloadStatus.value === 'loading',
+	onCancel: cancelUpdateConfirm,
+	onConfirm: confirmUpdate,
+})
 
 onMounted(loadGitStatus)
 </script>

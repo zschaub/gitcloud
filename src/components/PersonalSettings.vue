@@ -4,10 +4,11 @@ import NcButton from '@nextcloud/vue/components/NcButton'
 import NcNoteCard from '@nextcloud/vue/components/NcNoteCard'
 import NcDialog from '@nextcloud/vue/components/NcDialog'
 import NcTextField from '@nextcloud/vue/components/NcTextField'
-import { ref, computed } from 'vue'
+import { ref } from 'vue'
 import axios from '@nextcloud/axios'
 import { generateOcsUrl } from '@nextcloud/router'
 import { extractBlobErrorMessage, extractErrorMessage } from '../utils/ocs'
+import { useConfirmButtons } from '../composables/useConfirmButtons'
 
 const confirmOpen = ref(false)
 const confirmationText = ref('')
@@ -56,7 +57,7 @@ function closeConfirm() {
 }
 
 async function confirmDelete() {
-	if (confirmationText.value !== 'delete') return false
+	if (confirmationText.value !== 'delete') return
 	isDeleting.value = true
 	try {
 		const response = await axios.post(generateOcsUrl('apps/gitcloud/history/delete'))
@@ -70,22 +71,17 @@ async function confirmDelete() {
 	} finally {
 		isDeleting.value = false
 	}
-	return false
 }
 
-const confirmButtons = computed(() => [
-	{
-		label: 'Cancel',
-		variant: 'tertiary' as const,
-		callback: () => closeConfirm(),
-	},
-	{
-		label: isDeleting.value ? 'Deleting…' : 'Permanently delete',
-		variant: 'error' as const,
-		disabled: isDeleting.value || confirmationText.value !== 'delete',
-		callback: confirmDelete,
-	},
-])
+const confirmButtons = useConfirmButtons({
+	label: 'Permanently delete',
+	busyLabel: 'Deleting…',
+	variant: 'error',
+	busy: () => isDeleting.value,
+	disabled: () => confirmationText.value !== 'delete',
+	onCancel: closeConfirm,
+	onConfirm: confirmDelete,
+})
 </script>
 
 <template>

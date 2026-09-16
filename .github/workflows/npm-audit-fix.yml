@@ -24,7 +24,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        branches: ['main', 'master', 'stable31', 'stable30']
+        # Only `main` exists in this repo; the template's other branches never matched.
+        branches: ['main']
 
     name: npm-audit-fix-${{ matrix.branches }}
 

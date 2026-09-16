@@ -3,11 +3,12 @@ import NcDialog from '@nextcloud/vue/components/NcDialog'
 import NcButton from '@nextcloud/vue/components/NcButton'
 import NcLoadingIcon from '@nextcloud/vue/components/NcLoadingIcon'
 import CloseIcon from '@mdi/svg/svg/close.svg?raw'
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, watch, nextTick } from 'vue'
 import axios from '@nextcloud/axios'
 import { generateOcsUrl } from '@nextcloud/router'
 import { extractErrorMessage } from '../utils/ocs'
 import { fileName } from '../utils/path'
+import { useConfirmButtons } from '../composables/useConfirmButtons'
 
 const props = defineProps<{
     open: boolean;
@@ -25,6 +26,9 @@ interface Snapshot {
     message: string;
     status: string;
     createdAt: number;
+    // Returned by GET /snapshots and typed here, but deliberately not rendered: it is
+    // the chain a Phase 4 "Compare snapshots" view would walk. Re-confirmed as kept
+    // (not dead) by the 2026-09-15 maintenance sweep, as it was by 0.2.9's.
     parentSnapshotId: number | null;
 }
 
@@ -105,7 +109,7 @@ function requestRollback(snapshot: Snapshot) {
 }
 
 async function confirmRollback() {
-	if (!confirmSnapshot.value || !props.filePath) return false
+	if (!confirmSnapshot.value || !props.filePath) return
 	isRollingBack.value = true
 	try {
 		const response = await axios.post(generateOcsUrl('apps/gitcloud/rollback'), {
@@ -124,7 +128,6 @@ async function confirmRollback() {
 	} finally {
 		isRollingBack.value = false
 	}
-	return false
 }
 
 function cancelRollbackConfirm() {
@@ -157,6 +160,18 @@ function focusableElements(): HTMLElement[] {
 	return Array.from(panelRef.value.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
 		.filter((element) => element.offsetParent !== null)
 }
+
+// The nested confirm dialog takes focus while it is open and, on closing, hands it back
+// to whatever it captured - which after a rollback is a button the reloaded snapshot
+// list has already replaced, leaving focus on <body>, outside this drawer. The keydown
+// handler below is bound on the backdrop, so from there Escape and the focus trap both
+// stop working. Pulling focus back into the panel is what keeps the drawer keyboard-
+// operable for a second action.
+watch(confirmSnapshot, (snapshot, previous) => {
+	if (snapshot === null && previous !== null && props.open) {
+		nextTick(() => panelRef.value?.focus())
+	}
+})
 
 function onKeydown(event: KeyboardEvent) {
 	// The rollback-confirm NcDialog teleports its own markup to <body>, but it does not
@@ -193,22 +208,24 @@ function onKeydown(event: KeyboardEvent) {
 	}
 }
 
-const confirmButtons = computed(() => [
-	{
-		label: 'Cancel',
-		variant: 'tertiary' as const,
-		callback: () => cancelRollbackConfirm(),
-	},
-	{
-		label: isRollingBack.value ? 'Rolling back…' : 'Rollback',
-		variant: 'error' as const,
-		disabled: isRollingBack.value,
-		callback: confirmRollback,
-	},
-])
+const confirmButtons = useConfirmButtons({
+	label: 'Rollback',
+	busyLabel: 'Rolling back…',
+	variant: 'error',
+	busy: () => isRollingBack.value,
+	onCancel: cancelRollbackConfirm,
+	onConfirm: confirmRollback,
+})
 </script>
 
 <template>
+	<!--
+		The modal backdrop, not a control: the click is a click-outside convenience and
+		the keydown is the drawer's Escape/focus-trap handler. The dialog it contains is
+		what carries role/aria/focus management, and Escape works without this element
+		ever being reached by pointer or keyboard - so there is nothing to make focusable.
+	-->
+	<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -->
 	<div v-if="open"
 		class="rollback-panel__backdrop"
 		@click.self="close"

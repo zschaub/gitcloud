@@ -28,6 +28,8 @@ use Psr\Log\LoggerInterface;
  * @template-implements IEventListener<NodeRenamedEvent>
  */
 class GitTrackedNodeRenamedListener implements IEventListener {
+	use TrackedFolderDescendants;
+
 	public function __construct(
 		private SnapshotMapper $snapshotMapper,
 		private IRootFolder $rootFolder,
@@ -117,30 +119,23 @@ class GitTrackedNodeRenamedListener implements IEventListener {
 	 * corresponding new path, individually, the same as a single-file rename.
 	 */
 	private function autoCommitRenamedFolderDescendants(Node $source, Node $target, string $userId): void {
+		$context = $this->resolveTrackedFolderContext($source, $userId, VcsService::AUTO_COMMIT_RENAME);
+		if ($context === null) {
+			return;
+		}
+
+		$userFolder = $context['userFolder'];
+		$relativeOldFolderPath = $context['relativeFolderPath'];
+
 		try {
-			$sourcePath = $source->getPath();
 			$targetPath = $target->getPath();
 		} catch (\Throwable $e) {
 			return;
 		}
 
-		try {
-			$userFolder = $this->rootFolder->getUserFolder($userId);
-		} catch (\Throwable $e) {
-			$this->logger->warning(sprintf('Could not resolve user folder for %s while auto-committing a folder rename: %s', $userId, $e->getMessage()));
-			return;
-		}
-
-		$relativeOldFolderPath = $userFolder->getRelativePath($sourcePath);
-		if ($relativeOldFolderPath === null) {
-			return;
-		}
-		$relativeOldFolderPath = ltrim($relativeOldFolderPath, '/');
-		if ($relativeOldFolderPath === '') {
-			// Never react to the whole storage root being "renamed".
-			return;
-		}
-
+		// Not resolved through relativeFolderPath(): a folder moved *to* the storage
+		// root still has a name of its own, so the empty-path guard that applies to
+		// the source has nothing to catch here.
 		$relativeNewFolderPath = $userFolder->getRelativePath($targetPath);
 		if ($relativeNewFolderPath === null) {
 			return;
@@ -152,32 +147,7 @@ class GitTrackedNodeRenamedListener implements IEventListener {
 			return;
 		}
 
-		// Scoped to the old path in SQL rather than walking every snapshot the user
-		// has ever recorded: this fallback runs for *every* rename/move in the
-		// instance that isn't itself a tracked file, so it must stay cheap for the
-		// overwhelmingly common case of an ordinary untracked folder, which matches
-		// nothing here.
-		$latestSnapshotsByFileId = [];
-		foreach ($this->snapshotMapper->findAllForUserUnderPath($userId, $relativeOldFolderPath . '/') as $snapshot) {
-			$snapshotFileId = $snapshot->getFileId();
-			if ($snapshotFileId === null || isset($latestSnapshotsByFileId[$snapshotFileId])) {
-				// Ordered newest-first, so the first snapshot seen for a given
-				// file_id is already its latest.
-				continue;
-			}
-			$latestSnapshotsByFileId[$snapshotFileId] = $snapshot;
-		}
-
-		$descendants = [];
-		foreach ($latestSnapshotsByFileId as $descendantFileId => $snapshot) {
-			if ($snapshot->getStatus() === 'deleted') {
-				// Already deleted, so it can't have moved along with the folder.
-				continue;
-			}
-
-			$descendants[$descendantFileId] = ltrim($snapshot->getFilePath(), '/');
-		}
-
+		$descendants = $this->findTrackedDescendants($userId, $relativeOldFolderPath, VcsService::AUTO_COMMIT_RENAME);
 		if ($descendants === []) {
 			// Either a plain untracked folder was renamed/moved (this path prefix
 			// matches nothing) or a folder with no tracked descendants was -
@@ -185,9 +155,8 @@ class GitTrackedNodeRenamedListener implements IEventListener {
 			return;
 		}
 
-		$repositoryPath = $this->vcsService->resolveRepositoryPath($userFolder);
+		$repositoryPath = $this->resolveRepositoryPathForFolderChange($userFolder, $userId, VcsService::AUTO_COMMIT_RENAME);
 		if ($repositoryPath === false) {
-			$this->logger->warning(sprintf('Could not resolve repository path for %s while auto-committing a folder rename.', $userId));
 			return;
 		}
 
@@ -196,7 +165,7 @@ class GitTrackedNodeRenamedListener implements IEventListener {
 			// case above for why this is treated as a deletion of every descendant
 			// rather than a rename.
 			foreach ($descendants as $descendantFileId => $descendantOldPath) {
-				$result = $this->vcsService->autoCommitDelete($repositoryPath, $descendantOldPath, (int)$descendantFileId, $userId);
+				$result = $this->vcsService->autoCommitDelete($repositoryPath, $descendantOldPath, $descendantFileId, $userId);
 				if (!$result['success']) {
 					$this->logger->warning(sprintf('Failed to auto-commit deletion of %s after its folder was moved outside the working tree: %s', $descendantOldPath, $result['message']));
 				}
@@ -207,7 +176,7 @@ class GitTrackedNodeRenamedListener implements IEventListener {
 
 		foreach ($descendants as $descendantFileId => $descendantOldPath) {
 			$descendantNewPath = $relativeNewFolderPath . '/' . substr($descendantOldPath, strlen($relativeOldFolderPath) + 1);
-			$result = $this->vcsService->autoCommitRename($repositoryPath, $descendantOldPath, $descendantNewPath, (int)$descendantFileId, $userId);
+			$result = $this->vcsService->autoCommitRename($repositoryPath, $descendantOldPath, $descendantNewPath, $descendantFileId, $userId);
 			if (!$result['success']) {
 				$this->logger->warning(sprintf('Failed to auto-commit rename from %s to %s (inside renamed folder %s): %s', $descendantOldPath, $descendantNewPath, $relativeOldFolderPath, $result['message']));
 			}

@@ -229,21 +229,6 @@ class VcsService {
 	}
 
 	/**
-	 * Builds a real error message for a failed proc_open() call (e.g. resource limits,
-	 * a cwd that vanished mid-request, permission issues) from PHP's own last-error
-	 * state, instead of a generic "something went wrong" placeholder. Only called from
-	 * runProcess(), which clears the last error immediately before its proc_open() so
-	 * this reflects that call's own failure and not a stale, unrelated warning.
-	 *
-	 * $executable is named in the message so a failure to start `tar` (the history
-	 * backup) doesn't report itself as a git failure.
-	 */
-	private function describeProcOpenFailure(string $executable): string {
-		$lastError = error_get_last();
-		return sprintf('Unable to start the %s process: %s', basename($executable), $lastError['message'] ?? 'unknown error');
-	}
-
-	/**
 	 * Picks the clearest "git is unavailable" message for the current situation: a
 	 * dedicated message when the admin explicitly selected "static" mode but never
 	 * downloaded a bundled binary (since the fix is different - download it, rather
@@ -667,8 +652,8 @@ class VcsService {
 	private function withRepositoryLock(string $repositoryPath, callable $operation): array {
 		$lockPath = $this->resolveGitDirectory($repositoryPath) . self::LOCK_FILE_SUFFIX;
 
-		// Suppressed and checked via the return value, the same convention runProcess()'s
-		// own `@proc_open` uses. Failing to open the lock file is not worth failing an
+		// Suppressed and checked via the return value, the same convention
+		// ProcessRunner::run()'s own `@proc_open` uses. Failing to open the lock file is not worth failing an
 		// otherwise valid commit over, so this degrades to the previous unserialized
 		// behavior rather than blocking the user outright.
 		$handle = @fopen($lockPath, 'c');
@@ -766,48 +751,6 @@ class VcsService {
 	}
 
 	/**
-	 * Runs an external command without invoking a shell (so no argument escaping is
-	 * needed anywhere), capturing stdout and stderr together. The single place this
-	 * class starts a subprocess - shared by runGit()/runGitConfigGet()/runGitConfigSet()
-	 * and the backup tarball - so proc_open's failure handling, pipe draining and
-	 * output trimming can't drift apart between them.
-	 *
-	 * Only *trailing* whitespace is trimmed: `git status --porcelain`'s leading
-	 * status-code column can itself be a space (e.g. " M" for "modified, not
-	 * staged"), which a full trim() would silently eat from the first line.
-	 *
-	 * @param list<string> $argv
-	 * @param string|null $cwd Working directory, or null to inherit the current one.
-	 * @return array{success: bool, output: string}
-	 */
-	private function runProcess(array $argv, ?string $cwd = null): array {
-		// Suppressed: a failure here is deliberately captured via error_get_last()
-		// in describeProcOpenFailure() rather than left to PHP's own warning.
-		error_clear_last();
-		$process = @proc_open(
-			$argv,
-			[
-				1 => ['pipe', 'w'],
-				2 => ['pipe', 'w'],
-			],
-			$pipes,
-			$cwd,
-		);
-
-		if (!is_resource($process)) {
-			return ['success' => false, 'output' => $this->describeProcOpenFailure($argv[0] ?? 'git')];
-		}
-
-		$stdout = stream_get_contents($pipes[1]);
-		$stderr = stream_get_contents($pipes[2]);
-		fclose($pipes[1]);
-		fclose($pipes[2]);
-		$exitCode = proc_close($process);
-
-		return ['success' => $exitCode === 0, 'output' => rtrim($stdout . "\n" . $stderr)];
-	}
-
-	/**
 	 * Runs a git command in $cwd without invoking a shell, avoiding any need for argument escaping.
 	 * @param string[] $args
 	 * @return array{success: bool, output: string}
@@ -856,11 +799,11 @@ class VcsService {
 			}
 		}
 
-		// Only trailing whitespace is trimmed by runProcess(): `git status --porcelain`'s
+		// Only trailing whitespace is trimmed by ProcessRunner::run(): `git status --porcelain`'s
 		// leading status-code column can itself be a space (e.g. " M" for "modified,
 		// not staged"), which a full trim() would silently eat from the very first
 		// line of output.
-		return $this->runProcess(array_merge([$gitBinary], $this->gitLocationArgs($cwd), $args), $cwd);
+		return ProcessRunner::run(array_merge([$gitBinary], $this->gitLocationArgs($cwd), $args), $cwd);
 	}
 
 	/**
@@ -872,7 +815,7 @@ class VcsService {
 			return ['success' => false, 'output' => $this->gitUnavailableMessage()];
 		}
 
-		return $this->runProcess(array_merge([$gitBinary], $this->gitLocationArgs($cwd), ['config', '--get', $key]), $cwd);
+		return ProcessRunner::run(array_merge([$gitBinary], $this->gitLocationArgs($cwd), ['config', '--get', $key]), $cwd);
 	}
 
 	/**
@@ -884,7 +827,7 @@ class VcsService {
 			return ['success' => false, 'output' => $this->gitUnavailableMessage()];
 		}
 
-		return $this->runProcess(array_merge([$gitBinary], $this->gitLocationArgs($cwd), ['config', $key, $value]), $cwd);
+		return ProcessRunner::run(array_merge([$gitBinary], $this->gitLocationArgs($cwd), ['config', $key, $value]), $cwd);
 	}
 
 	/**
@@ -901,6 +844,14 @@ class VcsService {
 
 		$totalSizeBytes = 0;
 		foreach ($relativeFilePaths as $filePath) {
+			// The one place in this class that builds a filesystem path by
+			// concatenation. Every caller passes paths already resolved through a
+			// Nextcloud Node, so nothing hostile reaches here today - the guard is so
+			// that stays true if a future caller isn't as careful.
+			if ($this->escapesRepository($filePath)) {
+				continue;
+			}
+
 			$absolutePath = $repositoryPath . '/' . $filePath;
 			if (is_file($absolutePath)) {
 				$totalSizeBytes += filesize($absolutePath);
@@ -922,6 +873,18 @@ class VcsService {
 			'totalSizeBytes' => $totalSizeBytes,
 			'gitStatus' => $gitStatus,
 		];
+	}
+
+	/**
+	 * Whether a working-tree-relative path would resolve outside the repository -
+	 * i.e. it is absolute, or contains a `..` segment.
+	 */
+	private function escapesRepository(string $relativeFilePath): bool {
+		if (str_starts_with($relativeFilePath, '/')) {
+			return true;
+		}
+
+		return in_array('..', explode('/', $relativeFilePath), true);
 	}
 
 	/**
@@ -993,7 +956,7 @@ class VcsService {
 		}
 
 		try {
-			$snapshot = $this->snapshotMapper->find($snapshotId);
+			$snapshot = $this->snapshotMapper->find($snapshotId, $userId);
 		} catch (DoesNotExistException) {
 			return ['success' => false, 'message' => 'Snapshot not found.'];
 		}
@@ -1331,7 +1294,7 @@ class VcsService {
 		$gitDirectory = $this->resolveGitDirectory($repositoryPath);
 		$backupPath = sys_get_temp_dir() . '/gitcloud-backup-' . bin2hex(random_bytes(8)) . '.tar.gz';
 
-		$tarResult = $this->runProcess(['tar', '-czf', $backupPath, '-C', dirname($gitDirectory), basename($gitDirectory)]);
+		$tarResult = ProcessRunner::run(['tar', '-czf', $backupPath, '-C', dirname($gitDirectory), basename($gitDirectory)]);
 		if (!$tarResult['success']) {
 			@unlink($backupPath);
 			$this->logger->warning(sprintf('tar failed while creating a history backup: %s', $tarResult['output']));
@@ -1372,7 +1335,7 @@ class VcsService {
 	 * Recursively deletes a directory and its contents, reporting whether every
 	 * entry - including $path itself - was actually removed. Each unlink/rmdir is
 	 * `@`-suppressed and checked via its return value rather than its warning, the
-	 * same convention runProcess()'s own `@proc_open` uses; the walk deliberately
+	 * same convention ProcessRunner::run()'s own `@proc_open` uses; the walk deliberately
 	 * continues past a failure so the caller learns the whole outcome rather than
 	 * the first problem only.
 	 */

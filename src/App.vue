@@ -15,6 +15,7 @@ import { ref, computed, onMounted } from 'vue'
 import axios from '@nextcloud/axios'
 import { generateOcsUrl } from '@nextcloud/router'
 import { extractErrorMessage } from './utils/ocs'
+import { useConfirmButtons } from './composables/useConfirmButtons'
 
 const fileCount = ref(0)
 const dirCount = ref(0)
@@ -249,11 +250,7 @@ function openCommitForSelection() {
 
 function onCommitted() {
 	clearFileSelection()
-	const refreshes = [loadStatus(), loadDirectories()]
-	if (selectedDirectory.value) {
-		refreshes.push(loadDirectoryStatus(selectedDirectory.value))
-	}
-	Promise.all(refreshes)
+	refreshAll()
 }
 
 const rollbackPanelOpen = ref(false)
@@ -265,11 +262,7 @@ function openRollbackForFile(file: string) {
 }
 
 function onRolledBack() {
-	const refreshes = [loadStatus(), loadDirectories()]
-	if (selectedDirectory.value) {
-		refreshes.push(loadDirectoryStatus(selectedDirectory.value))
-	}
-	Promise.all(refreshes)
+	refreshAll()
 }
 
 interface UntrackTarget {
@@ -297,11 +290,30 @@ function cancelUntrackConfirm() {
 	untrackConfirmTarget.value = null
 }
 
+/**
+ * Reloads everything a commit, rollback or untrack can invalidate. Each loader sets
+ * its own error banner, so a failure here is already reported to the user - but the
+ * rejection still has to be swallowed explicitly, since two of the three callers are
+ * synchronous event handlers that would otherwise leave an unhandled rejection.
+ */
+async function refreshAll() {
+	const refreshes = [loadStatus(), loadDirectories()]
+	if (selectedDirectory.value) {
+		refreshes.push(loadDirectoryStatus(selectedDirectory.value))
+	}
+
+	try {
+		await Promise.all(refreshes)
+	} catch {
+		// Already surfaced by whichever loader failed.
+	}
+}
+
 // After untracking, the selected directory may no longer be returned by the
 // backend at all (e.g. its last file was just untracked), so fall back to
 // Overview instead of showing a now-nonexistent Directory Detail view.
 async function refreshAfterUntrack() {
-	await Promise.all([loadStatus(), loadDirectories()])
+	await refreshAll()
 	if (selectedDirectory.value && !directories.value.some((dir) => dir.path === selectedDirectory.value)) {
 		deselectDirectory()
 	}
@@ -309,7 +321,7 @@ async function refreshAfterUntrack() {
 
 async function confirmUntrack() {
 	const target = untrackConfirmTarget.value
-	if (!target) return false
+	if (!target) return
 	isUntracking.value = true
 	try {
 		const url = target.type === 'file' ? 'apps/gitcloud/untrack' : 'apps/gitcloud/untrack-directory'
@@ -325,22 +337,16 @@ async function confirmUntrack() {
 	} finally {
 		isUntracking.value = false
 	}
-	return false
 }
 
-const untrackConfirmButtons = computed(() => [
-	{
-		label: 'Cancel',
-		variant: 'tertiary' as const,
-		callback: () => cancelUntrackConfirm(),
-	},
-	{
-		label: isUntracking.value ? 'Stopping…' : 'Stop tracking',
-		variant: 'error' as const,
-		disabled: isUntracking.value,
-		callback: confirmUntrack,
-	},
-])
+const untrackConfirmButtons = useConfirmButtons({
+	label: 'Stop tracking',
+	busyLabel: 'Stopping…',
+	variant: 'error',
+	busy: () => isUntracking.value,
+	onCancel: cancelUntrackConfirm,
+	onConfirm: confirmUntrack,
+})
 </script>
 
 <template>

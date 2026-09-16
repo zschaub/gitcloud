@@ -780,12 +780,12 @@ class ApiController extends OCSController {
 			);
 		}
 
-		$userFolder = $this->getUserFolderOrErrorResponse();
-		if ($userFolder instanceof DataResponse) {
-			return $userFolder;
+		$userId = $this->getUserIdOrErrorResponse();
+		if ($userId instanceof DataResponse) {
+			return $userId;
 		}
 
-		$result = $this->vcsService->untrackFile($this->userSession->getUser()->getUID(), $path);
+		$result = $this->vcsService->untrackFile($userId, $path);
 
 		return new DataResponse(
 			[
@@ -821,12 +821,12 @@ class ApiController extends OCSController {
 			);
 		}
 
-		$userFolder = $this->getUserFolderOrErrorResponse();
-		if ($userFolder instanceof DataResponse) {
-			return $userFolder;
+		$userId = $this->getUserIdOrErrorResponse();
+		if ($userId instanceof DataResponse) {
+			return $userId;
 		}
 
-		$result = $this->vcsService->untrackDirectory($this->userSession->getUser()->getUID(), $path);
+		$result = $this->vcsService->untrackDirectory($userId, $path);
 
 		return new DataResponse(
 			[
@@ -1011,6 +1011,23 @@ class ApiController extends OCSController {
 	 * @return Folder|DataResponse<Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
 	 */
 	private function getUserFolderOrErrorResponse(): Folder|DataResponse {
+		$userId = $this->getUserIdOrErrorResponse();
+		if ($userId instanceof DataResponse) {
+			return $userId;
+		}
+
+		return $this->rootFolder->getUserFolder($userId);
+	}
+
+	/**
+	 * The logged-in user's UID, or a 401 response. For the handlers that genuinely
+	 * only need to know *who* is asking - untrackFile()/untrackDirectory() work purely
+	 * on `gitcloud_snapshots` rows and never resolve a path through the user folder -
+	 * so they no longer mount the user's filesystem just to use it as an auth gate and
+	 * throw the result away.
+	 * @return string|DataResponse<Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 */
+	private function getUserIdOrErrorResponse(): string|DataResponse {
 		$user = $this->userSession->getUser();
 		if ($user === null) {
 			return new DataResponse(
@@ -1022,7 +1039,7 @@ class ApiController extends OCSController {
 			);
 		}
 
-		return $this->rootFolder->getUserFolder($user->getUID());
+		return $user->getUID();
 	}
 
 	/**

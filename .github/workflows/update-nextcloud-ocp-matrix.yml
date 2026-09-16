@@ -23,8 +23,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        branches: ['master']
-        target: ['stable30']
+        # This repo's default branch is `main`, and it pins to exactly one Nextcloud
+        # major (see appinfo/info.xml), so there is a single branch/target pair
+        # rather than the template's `master` + older-stable default.
+        branches: ['main']
+        target: ['stable34']
 
     name: update-nextcloud-ocp-${{ matrix.branches }}
 

@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use OCA\GitCloud\Service\StaticGitInstaller;
+
 /**
  * Downloads the pinned gitcloud-git-static release binaries (see git-static.json in
  * this directory) into bin/<arch>/git at the app root, verifying each download against
@@ -12,75 +14,43 @@ declare(strict_types=1);
  * `composer install` shouldn't silently require. Safe to skip entirely: GitCloud falls
  * back to a system-installed git on PATH when bin/<arch>/git isn't present.
  *
- * Shells out to curl/tar rather than using PHP's URL-fopen wrappers or ext-phar, for the
- * same reason VcsService itself shells out to git directly instead of a PHP library -
- * see README.md's Requirements section.
+ * The actual download/verify/extract/install work is StaticGitInstaller's, shared with
+ * the "Download static git" button in Settings > Administration > GitCloud so the two
+ * can't drift apart (they already had once - see that class). It shells out to curl/tar
+ * rather than using PHP's URL-fopen wrappers or ext-phar, for the same reason VcsService
+ * shells out to git directly instead of using a PHP library - see README.md.
+ *
+ * Unlike the settings-page button, which installs only the running server's own
+ * architecture, this installs every architecture the pin publishes - it's the packaging
+ * step, not an end-user one.
  */
 
 $rootDir = dirname(__DIR__);
-$pin = json_decode(file_get_contents(__DIR__ . '/git-static.json'), true, flags: JSON_THROW_ON_ERROR);
 
-foreach ($pin['assets'] as $arch => $asset) {
-	$url = sprintf('https://github.com/%s/releases/download/%s/%s', $pin['repo'], $pin['tag'], $asset['file']);
-	echo "Fetching {$asset['file']} ({$arch})...\n";
+$autoloader = $rootDir . '/vendor/autoload.php';
+if (!is_file($autoloader)) {
+	fwrite(STDERR, "Run `composer install` first: {$autoloader} is missing.\n");
+	exit(1);
+}
+require_once $autoloader;
 
-	$workDir = sys_get_temp_dir() . '/gitcloud-git-static-' . bin2hex(random_bytes(8));
-	mkdir($workDir, 0755, true);
-	$archivePath = $workDir . '/' . $asset['file'];
+$pin = StaticGitInstaller::loadPin($rootDir);
+if ($pin === null || !isset($pin['assets']) || !is_array($pin['assets'])) {
+	fwrite(STDERR, "Could not read build/git-static.json.\n");
+	exit(1);
+}
 
-	try {
-		$exitCode = null;
-		passthru('curl -fsSL -o ' . escapeshellarg($archivePath) . ' ' . escapeshellarg($url), $exitCode);
-		if ($exitCode !== 0 || !is_file($archivePath)) {
-			fwrite(STDERR, "Failed to download {$url}\n");
-			exit(1);
-		}
+foreach (array_keys($pin['assets']) as $arch) {
+	echo "Fetching static git for {$arch}...\n";
 
-		$actualSha256 = hash_file('sha256', $archivePath);
-		if (!hash_equals($asset['sha256'], (string) $actualSha256)) {
-			fwrite(STDERR, sprintf(
-				"Checksum mismatch for %s: expected %s, got %s\n",
-				$asset['file'],
-				$asset['sha256'],
-				$actualSha256,
-			));
-			exit(1);
-		}
-
-		passthru('tar -xzf ' . escapeshellarg($archivePath) . ' -C ' . escapeshellarg($workDir), $exitCode);
-		if ($exitCode !== 0) {
-			fwrite(STDERR, "Failed to extract {$asset['file']}\n");
-			exit(1);
-		}
-
-		// The tarball's top-level directory is named after the archive itself
-		// minus its .tar.gz extension (see gitcloud-git-static's own packaging).
-		$extractedDir = $workDir . '/' . basename($asset['file'], '.tar.gz');
-		if (!is_dir($extractedDir) || !is_file($extractedDir . '/git')) {
-			fwrite(STDERR, "Unexpected archive layout in {$asset['file']}\n");
-			exit(1);
-		}
-
-		$binDir = $rootDir . '/bin/' . $arch;
-		if (!is_dir($binDir)) {
-			mkdir($binDir, 0755, true);
-		}
-
-		copy($extractedDir . '/git', $binDir . '/git');
-		chmod($binDir . '/git', 0755);
-		// Read by GitStaticBinaryService::getStatus() to tell "up to date" apart
-		// from "installed under an older pin, before GitCloud itself was upgraded" -
-		// see that class for the "Check for updates" feature this backs.
-		file_put_contents($binDir . '/git.version', $pin['tag']);
-		// Carried along for GPL-2.0 compliance and build provenance, not read by
-		// VcsService at runtime - only bin/<arch>/git itself is ever executed.
-		copy($extractedDir . '/COPYING', $binDir . '/COPYING');
-		copy($extractedDir . '/BUILD.md', $binDir . '/BUILD.md');
-
-		echo 'OK: bin/' . $arch . '/git (' . number_format(filesize($binDir . '/git') / 1024 / 1024, 1) . " MB)\n";
-	} finally {
-		exec('rm -rf ' . escapeshellarg($workDir));
+	$result = StaticGitInstaller::install($rootDir, (string)$arch, $pin);
+	if (!$result['success']) {
+		fwrite(STDERR, $result['message'] . "\n");
+		exit(1);
 	}
+
+	$binaryPath = $rootDir . '/bin/' . $arch . '/git';
+	printf("OK: bin/%s/git (%s MB)\n", $arch, number_format(filesize($binaryPath) / 1024 / 1024, 1));
 }
 
 echo "Done.\n";
