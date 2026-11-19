@@ -5,7 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.11] - Unreleased
+## [0.3.0] - 2026-11-19
+
+### Added
+
+- **Nextcloud 33 and 35 support.** GitCloud now installs and runs on Nextcloud 33, 34 and 35 from a single build: `appinfo/info.xml` goes from `min-version="34" max-version="34"` to `min-version="33" max-version="35"`. It has its own minor version because widening the supported platform range is a notable change. Nextcloud 32 was considered and deliberately **not** added: its Files app ships `@nextcloud/files` 3.x and registers actions through `window._nc_fileactions` rather than 4.x's `_nc_files_scope.v4_0`. The "Add to GitCloud" action would therefore never appear there (AGENTS.md describes this silent failure). Fixing that needs a second, runtime-selected action registration in `src/fileActions/addToGitCloud.js`, which is real new code for a major that is at or near end of life.
+  - **No PHP or JavaScript changed.** Before widening the range, every server API GitCloud touches was compared between real checkouts of `stable33` (33.0.11), `stable34` (34.0.3) and `stable35` (35.0.3). That covered every `OCP\*` class imported under `lib/` and `tests/`, plus the legacy and private pieces most at risk of removal:
+    - `OCP\Util::connectHook` and the `OC_Filesystem` `write` hook behind `GitRepositoryWriteGuard`. Dav's `File::emitPreHooks()` emits it identically in all three versions, with the same by-reference `run` flag.
+    - `remote.php`'s `loadApps(['filesystem', 'logging'])`, which 0.2.7's `<types><filesystem/>` fix relies on.
+    - `HookConnector`'s write, delete and rename paths.
+    - `OCA\Files_Trashbin\Events\NodeRestoredEvent` (identical in all three).
+    - `OC_App::loadApp` in `tests/bootstrap.php`.
+    - The Files app's action registry. 33 and 35 both pin `@nextcloud/files ^4.1.1`, and all three versions' built `dist/` use the same `_nc_files_scope.v4_0` scope, so the "Add to GitCloud" action registers on each.
+  - Between 33 and 34, the differences in the interfaces GitCloud uses are 34 adding native return types (`IUpdater`, `IUser`, `IUserManager`, `IAppManager::getAppInfo`, `Folder::getDirectoryListing`, several `Util` statics) and new methods (`IAppManager::getAppNamespace`/`getAppFromNamespace`, `IDBConnection::getTypedQueryBuilder`, `IURLGenerator::linkToRemote`, `IUser::canEditProperty`, `IUserManager::getAvatarUrlLight`/`Dark`, `Util::sanitizeWordsAndEmojis`). GitCloud calls none of the new methods (checked by grep) and implements none of the changed interfaces, so the added return types don't affect it either.
+  - Between 34 and 35: several interfaces gained native return types (`IUser`, `ISchemaWrapper`), `App::getContainer()` and `IBootContext`'s containers now return `ContainerInterface`, `IRootFolder` no longer extends `Emitter`, and `Entity::addType()` also accepts a `ColumnType`. GitCloud never calls the container accessors or `IRootFolder::listen()`, and it only *calls* the newly-typed methods without implementing or overriding them.
+  - PHP floors per `lib/versioncheck.php`: 33 and 34 need ≥ 8.2, 35 needs ≥ 8.3, and all three reject 8.6+. composer.json's `php: ^8.1` / `platform.php: 8.1` is left alone, since it is a minimum and the code stays 8.1-compatible.
+
+### Changed
+
+- **CI: the PHPUnit job now covers all three majors.** `.github/workflows/phpunit.yml` replaces its flat `php × server` product with an explicit `include:` list, because each major has its own PHP floor: stable33 and stable34 each run on PHP 8.2 and 8.3, and stable35 on 8.3 and 8.4. The Psalm, PHP-lint and OpenAPI workflows needed no edit, since they derive their matrix from `info.xml`'s range through `nextcloud-version-matrix`.
+- **`nextcloud/ocp` moves from `dev-stable34` to `dev-stable33`** in `composer.json`/`composer.lock`, so local static analysis and the IDE check against the *lowest* supported major and flag any API that exists only in a newer one. `update-nextcloud-ocp-matrix.yml` targets `stable33` to match, and its comment now explains why it tracks `min-version`. `stable33`'s ocp no longer pulls in `psr/http-client`/`psr/http-message`, so the lock drops both.
+  - The lock was regenerated with `--ignore-platform-req=php`. `nextcloud/ocp` (stable33 *and* the previously-locked stable34) requires PHP ≥ 8.2, while `config.platform.php` is 8.1, so the existing lock must already have been resolved the same way. The platform setting is left unchanged, but note the mismatch: no supported Nextcloud runs on 8.1 any more.
+- AGENTS.md, README.md and ROADMAP.md are updated for the 33–35 range. AGENTS.md now also documents the new `stable33`/`stable35` dev containers.
+
+Verified with the full PHPUnit suite, **184 tests, 446 assertions**, passing on **all three** servers as the unprivileged `www-data` user with nothing skipped: `master-stable33-1` (Nextcloud 33.0.11, PHP 8.3.36), `master-stable34-1` (34.0.3) and `master-stable35-1` (35.0.3, PHP 8.3.36). 34 and 35 were re-run after the ocp re-pin.
+- On 33, `occ app:enable gitcloud` succeeded without `--force` on a fresh instance, which proves the new range and runs every migration from scratch. On 34 and 35, `occ upgrade` took GitCloud from 0.2.11 to 0.3.0 cleanly, running the `MoveGitDirectoryOutOfUserFiles` repair step on 35 for the first time.
+- Psalm was run inside the stable33 container, because it crashes on the host's PHP 8.5 as noted since 0.1.14. It produced the **identical** 165 findings against `ocp:dev-stable33` as against a temporary copy pinned to `dev-stable34`: no finding added or removed. Those 165 are the long-standing baseline (109 recorded in 0.1.18), and none of them stem from the 33 stubs.
+- `composer lint` and `composer cs:check` also passed, and every edited workflow parses as valid YAML.
+
+The stable33 and stable35 containers see this same checkout through bind mounts in nextcloud-docker-dev's `docker-compose.override.yml`. Those mounts can be stale just like stable34's: before a `docker restart`, stable35 served a September copy of `info.xml` (0.2.11 / max-version 34). Every container was checked file-for-file (md5) against the host before its tests counted.
+
+### Manual verification
+
+- The app was not driven by the assistant (per AGENTS.md). **The user then checked it by hand on both new versions (https://stable33.local and https://stable35.local) on 2026-11-19 and reported that everything works.** The checklist covered:
+  - The "Add to GitCloud" right-click action and its styled commit dialog. This was the main risk, since a Files-library mismatch would hide the action without any error.
+  - The dashboard's commit, History and rollback.
+  - Auto-commits on delete, rename and trash-restore.
+  - The `.git` upload guard.
+  - The admin and personal settings pages.
+
+## [0.2.11] - 2026-11-19
 
 ### Fixed
 
@@ -105,7 +144,7 @@ Verified with the full PHPUnit suite - **184 tests, 446 assertions**, unchanged,
 - The **static git integration** (0.2.4/0.2.5) is confirmed working end-to-end against a real running instance — reported verified by the user on 2026-09-14, closing the "Known limitation" both of those entries shipped with. README's Requirements and Installation sections drop the "PATH-installed git remains the documented, safe default for now" caveat and present system git and the bundled static binary as two equally supported options, with the three admin modes (Automatic / System git / Static git) described in one place. Two rough edges in the install-failure and unknown-installed-version paths are still open as separate bugs (Phase 3 items 5 and 6) - those were logged by the 2026-09-13 review, not by this verification, and are deliberately not treated as closed by it.
 - The roadmap past Phase 2 is split in two, since Phase 3 had grown to hold everything not yet built. **Phase 3 - Gaps & Fixes** now holds only gaps (things that should already work but don't) and small self-contained fixes: the five shipped items (0.2.1, 0.2.2, 0.2.3, static git, and 0.2.10's fail-fast) plus the nine open bugs, which fold in from what used to be a separate "Known Bugs" section. **Phase 4 - New Features** is new and holds every genuinely new capability: compare snapshots, visual branch management, delete commits, multi-file rollback, diff/preview, ignore patterns, snapshot pruning - and **shared / group folder support**, added here and flagged as exploratory ("may not be feasible in this form"), since it needs a repository per group folder rather than per user. The Obsidian kanban was split the same way: a new Phase 4 board took the eight feature cards, which kept their numbers, retagged `#GC-Phase3-N` to `#GC-Phase4-N`.
 - The full "Development Roadmap & Milestones" section (all four phases, including every ✅ done item's detailed writeup) moved out of README.md into a new **ROADMAP.md**, since it had grown long enough to push the actually-useful "what is this app and how do I install/use it" content further down the page on every visitor's first read. README's "Current State" section stays as a short, at-a-glance summary and now links to ROADMAP.md for the full phase-by-phase history and future plans; the two "see the Phase 3 item below" / "see Phase 4 below" cross-references inside README's own Requirements section were updated to point at ROADMAP.md instead of a now-nonexistent local anchor. AGENTS.md's "Keep These in Sync" list gained ROADMAP.md alongside README/CHANGELOG/info.xml, so it stays covered by the same LLM housekeeping convention going forward.
-- No code changed for any of this; `appinfo/info.xml` is bumped to 0.2.11 to match this entry. **This version is still open** - the next feature is planned to land under 0.2.11 as well, so this entry will grow before release and its date is filled in then.
+- No code changed for any of this; `appinfo/info.xml` is bumped to 0.2.11 to match this entry. 0.2.11 was closed as-is on 2026-11-19; the next change (Nextcloud 35 support) shipped as its own 0.3.0 instead.
 
 ## [0.2.10] - 2026-09-14
 

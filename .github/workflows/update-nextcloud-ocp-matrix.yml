@@ -23,11 +23,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # This repo's default branch is `main`, and it pins to exactly one Nextcloud
-        # major (see appinfo/info.xml), so there is a single branch/target pair
-        # rather than the template's `master` + older-stable default.
+        # This repo's default branch is `main`, so there is a single branch/target pair
+        # rather than the template's `master` + older-stable default. The target is the
+        # *lowest* Nextcloud major appinfo/info.xml supports (min-version), not the
+        # highest: static analysis against the oldest supported API is what flags a call
+        # that only exists in a newer major. Bump it when min-version is raised.
         branches: ['main']
-        target: ['stable34']
+        target: ['stable33']
 
     name: update-nextcloud-ocp-${{ matrix.branches }}
 

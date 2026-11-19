@@ -8,8 +8,8 @@
 # checkout-app-into-apps/ shape rather than the simpler single-checkout lint workflows
 # in this directory.
 #
-# The server version is pinned to the single major appinfo/info.xml supports
-# (min-version=34, max-version=34); update both together.
+# The server versions below must cover every major appinfo/info.xml supports
+# (currently min-version=33, max-version=35); update both together.
 
 name: PHPUnit
 
@@ -36,15 +36,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 8.2 is the floor here, not composer.json's `^8.1`: Nextcloud 34 itself
-        # refuses to run below 8.2 (lib/versioncheck.php), so an 8.1 job could never
-        # get as far as installing the server. The app's own `^8.1` is left alone -
-        # it is a minimum, and code written for 8.1 runs fine on 8.2+ - but nothing
-        # can actually exercise 8.1 while info.xml pins to this one Nextcloud major.
-        php-versions: ['8.2', '8.3']
-        server-versions: ['stable34']
+        # Each server major has its own PHP floor, so this is an explicit list rather
+        # than a php x server product: Nextcloud 33 and 34 refuse to run below 8.2 and
+        # Nextcloud 35 below 8.3 (each one's lib/versioncheck.php), and all three refuse
+        # 8.6+. Each major is tested at its own floor plus one version above it.
+        # composer.json's `^8.1` is left alone - it is a minimum, and code written for
+        # 8.1 runs fine on 8.2+ - but no supported Nextcloud major can exercise 8.1.
+        include:
+          - server-versions: 'stable33'
+            php-versions: '8.2'
+          - server-versions: 'stable33'
+            php-versions: '8.3'
+          - server-versions: 'stable34'
+            php-versions: '8.2'
+          - server-versions: 'stable34'
+            php-versions: '8.3'
+          - server-versions: 'stable35'
+            php-versions: '8.3'
+          - server-versions: 'stable35'
+            php-versions: '8.4'
 
-    name: phpunit-sqlite php${{ matrix.php-versions }}
+    name: phpunit-sqlite ${{ matrix.server-versions }} php${{ matrix.php-versions }}
 
     steps:
       - name: Set up php ${{ matrix.php-versions }}

@@ -61,6 +61,11 @@ We tackle this project in progressive phases to ensure stability and testability
 
 All nine of the 2026-09-13 code review's known bugs, all eleven of the 2026-09-15 deep review's — including the two that could lose file content — and that review's maintenance sweep are fixed as of 0.2.11. **Phase 3 is complete**; Phase 4 is next. Full repro steps and suggested fixes for every item live on the Phase 3 kanban.
 
+## ✅ Platform support
+
+- ✅ ~~Nextcloud 33 and 35~~ — done in 0.3.0. GitCloud supports **Nextcloud 33, 34 and 35** from one build (`min-version="33" max-version="35"`). Every server API GitCloud uses was checked against real 33.0.11 and 35.0.3 checkouts and found compatible. That includes the legacy pieces most likely to break: the `OC_Filesystem` write hook behind the `.git` write guard, `remote.php`'s filesystem-type app loading, the trash-restore event, and the Files app's `@nextcloud/files` 4.x `v4_0` action scope. No code change was needed. CI's PHPUnit job runs on all three majors, and `nextcloud/ocp` is pinned to the lowest one (`dev-stable33`). When the next major comes out, repeat the same process: compare its `lib/public` against the lowest supported major for the classes GitCloud imports, raise `max-version`, add it to the PHPUnit matrix, and test in a container for that major.
+- **Nextcloud 32 — deliberately not supported.** Its Files app still uses `@nextcloud/files` 3.x (`window._nc_fileactions`), so "Add to GitCloud" would never appear there. Supporting it would need a second, runtime-selected action registration in `src/fileActions/addToGitCloud.js`. That is real new code for a major at or near end of life, so it isn't worth it unless a real user needs 32.
+
 ## 🔮 Phase 4: New Features (Exploratory)
 
 **Goal:** Genuinely new capabilities, once the Phase 3 gaps are closed. Everything here is a *candidate* — scope, and whether an item is worth doing at all, gets decided when it's picked up.
