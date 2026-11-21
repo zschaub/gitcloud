@@ -107,6 +107,16 @@ class VcsService {
 	 */
 	public const MAX_DIFF_LENGTH = 200000;
 
+	/** getWorkingTreeChanges(): the file differs from its last commit and has a text diff. */
+	public const WORKING_TREE_TEXT = 'text';
+	/** getWorkingTreeChanges(): the file differs from its last commit, but not as text. */
+	public const WORKING_TREE_BINARY = 'binary';
+	/** getWorkingTreeChanges(): the file matches its last commit. */
+	public const WORKING_TREE_UNCHANGED = 'unchanged';
+
+	/** How much of an untracked file is checked for a NUL byte - the same amount git checks. */
+	private const BINARY_SNIFF_LENGTH = 8000;
+
 	/**
 	 * $appManager and $appConfig are nullable/optional (rather than required) so every
 	 * existing direct `new VcsService(...)` call site - in tests, which don't care about
@@ -1122,9 +1132,20 @@ class VcsService {
 			return ['success' => false, 'message' => sprintf('Failed to compare snapshot: %s', $this->summariseGitOutput($result['output']))];
 		}
 
-		$diff = $result['output'];
+		return $this->buildDiffResult($result['output']);
+	}
+
+	/**
+	 * Shared post-processing for every diff handed to the dashboard, so the History drawer
+	 * and the commit dialog can't drift apart: binary detection from git's own "Binary
+	 * files differ" line, and the MAX_DIFF_LENGTH cap, cut at a line boundary.
+	 *
+	 * @param bool $alreadyTruncated Whether the caller already had to cut its input short.
+	 * @return array{success: bool, message: string, diff: string, binary: bool, truncated: bool}
+	 */
+	private function buildDiffResult(string $diff, bool $alreadyTruncated = false): array {
 		$binary = preg_match('/^Binary files .* differ$/m', $diff) === 1;
-		$truncated = false;
+		$truncated = $alreadyTruncated;
 		if (strlen($diff) > self::MAX_DIFF_LENGTH) {
 			$cut = substr($diff, 0, self::MAX_DIFF_LENGTH);
 			$lastNewline = strrpos($cut, "\n");
@@ -1139,6 +1160,197 @@ class VcsService {
 			'binary' => $binary,
 			'truncated' => $truncated,
 		];
+	}
+
+	/**
+	 * Classifies each file for the commit dialog's "Show changes" preview, comparing the
+	 * file on disk with the last commit: `text` (has a text diff to show), `binary` (has
+	 * changes, but none git would show as text) or `unchanged` (nothing to show). A file
+	 * that can't be read or whose path is invalid is left out entirely.
+	 *
+	 * Files git already tracks are answered by one batched `git diff --numstat`, which
+	 * reports `-` instead of line counts exactly when git would print "Binary files
+	 * differ" - the same rule isBinaryFile() uses. Files git doesn't track yet (new
+	 * files, or every file before the first commit) are `binary` if a NUL byte appears in
+	 * their first 8000 bytes, which is git's own heuristic, and `text` otherwise.
+	 *
+	 * Read-only, so it takes no repository lock.
+	 *
+	 * @param list<string> $relativeFilePaths Paths relative to $repositoryPath.
+	 * @return array<string, string> Path => one of the WORKING_TREE_* constants.
+	 */
+	public function getWorkingTreeChanges(string $repositoryPath, array $relativeFilePaths): array {
+		$paths = [];
+		foreach ($relativeFilePaths as $path) {
+			if (trim($path) !== '' && !$this->escapesRepository($path)) {
+				$paths[$path] = true;
+			}
+		}
+		$paths = array_keys($paths);
+		if ($paths === []) {
+			return [];
+		}
+
+		$tracked = $this->hasHeadCommit($repositoryPath) ? $this->listPathsTrackedByGit($repositoryPath, $paths) : [];
+
+		$kinds = [];
+		$trackedPaths = array_values(array_filter($paths, static fn (string $path): bool => isset($tracked[$path])));
+		if ($trackedPaths !== []) {
+			// -z so a path containing a space isn't quoted; --no-renames because diff.renames
+			// is on by default and a rename record has a different -z shape.
+			$result = $this->runGit($repositoryPath, array_merge(
+				['diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', 'HEAD', '--'],
+				$this->literalPathspecs($trackedPaths),
+			));
+			if ($result['success']) {
+				foreach ($trackedPaths as $path) {
+					$kinds[$path] = self::WORKING_TREE_UNCHANGED;
+				}
+				foreach (explode("\0", $result['output']) as $record) {
+					$fields = explode("\t", $record, 3);
+					if (count($fields) === 3 && isset($kinds[$fields[2]])) {
+						$kinds[$fields[2]] = $fields[0] === '-' && $fields[1] === '-' ? self::WORKING_TREE_BINARY : self::WORKING_TREE_TEXT;
+					}
+				}
+			} else {
+				$this->logger->warning(sprintf('git diff --numstat failed while classifying working-tree changes: %s', $result['output']));
+			}
+		}
+
+		foreach ($paths as $path) {
+			if (isset($tracked[$path])) {
+				continue;
+			}
+			$head = $this->readFileHead($repositoryPath . '/' . $path, self::BINARY_SNIFF_LENGTH);
+			if ($head !== null) {
+				$kinds[$path] = str_contains($head['content'], "\0") ? self::WORKING_TREE_BINARY : self::WORKING_TREE_TEXT;
+			}
+		}
+
+		return $kinds;
+	}
+
+	/**
+	 * A unified diff of a file on disk against its last committed content, for the commit
+	 * dialog's "Show changes" preview. Same result shape as getSnapshotDiff().
+	 *
+	 * A file git already tracks is diffed with `git diff HEAD`. A file git doesn't track
+	 * yet gets an "everything added" hunk built from its content here rather than with
+	 * `git diff --no-index`, which exits 1 whenever there are differences and so can't be
+	 * told apart from a real failure. Only the first MAX_DIFF_LENGTH bytes of such a file
+	 * are read - commit candidates can be as large as the admin size limit allows.
+	 *
+	 * Read-only, so it takes no repository lock.
+	 *
+	 * @param string $relativeFilePath Path of the file, relative to $repositoryPath.
+	 * @return array{success: bool, message: string, diff?: string, binary?: bool, truncated?: bool}
+	 */
+	public function getWorkingTreeDiff(string $repositoryPath, string $relativeFilePath): array {
+		if (trim($relativeFilePath) === '' || $this->escapesRepository($relativeFilePath)) {
+			return ['success' => false, 'message' => 'No valid file selected.'];
+		}
+
+		if ($this->hasHeadCommit($repositoryPath) && $this->listPathsTrackedByGit($repositoryPath, [$relativeFilePath]) !== []) {
+			$result = $this->runGit($repositoryPath, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', 'HEAD', '--', $this->literalPathspec($relativeFilePath)]);
+			if (!$result['success']) {
+				$this->logger->warning(sprintf('git diff failed for working-tree file %s: %s', $relativeFilePath, $result['output']));
+				return ['success' => false, 'message' => sprintf('Failed to compare the file with its last commit: %s', $this->summariseGitOutput($result['output']))];
+			}
+
+			return $this->buildDiffResult($result['output']);
+		}
+
+		// One byte past the cap, so a file of exactly MAX_DIFF_LENGTH bytes isn't flagged.
+		$head = $this->readFileHead($repositoryPath . '/' . $relativeFilePath, self::MAX_DIFF_LENGTH + 1);
+		if ($head === null) {
+			return ['success' => false, 'message' => 'The file could not be read.'];
+		}
+
+		$content = $head['content'];
+		$truncated = $head['truncated'] || strlen($content) > self::MAX_DIFF_LENGTH;
+		if ($truncated) {
+			$content = substr($content, 0, self::MAX_DIFF_LENGTH);
+		}
+
+		if (str_contains(substr($content, 0, self::BINARY_SNIFF_LENGTH), "\0")) {
+			return ['success' => true, 'message' => '', 'diff' => '', 'binary' => true, 'truncated' => false];
+		}
+
+		return $this->buildDiffResult($this->buildAddedFileHunk($content, $truncated), $truncated);
+	}
+
+	/**
+	 * An "everything added" unified-diff hunk for a new file's content. When the content
+	 * was cut short, its unfinished last line is dropped so the hunk ends on a whole line.
+	 */
+	private function buildAddedFileHunk(string $content, bool $truncated): string {
+		if ($content === '') {
+			return '';
+		}
+
+		$endsWithNewline = str_ends_with($content, "\n");
+		if ($truncated && !$endsWithNewline) {
+			// A single line longer than the cap is kept, cut short, rather than dropped.
+			$lastNewline = strrpos($content, "\n");
+			if ($lastNewline !== false) {
+				$content = substr($content, 0, $lastNewline + 1);
+				$endsWithNewline = true;
+			}
+		}
+
+		$lines = explode("\n", $endsWithNewline ? substr($content, 0, -1) : $content);
+		$hunk = sprintf("@@ -0,0 +1,%d @@\n", count($lines));
+		foreach ($lines as $line) {
+			$hunk .= '+' . $line . "\n";
+		}
+		if (!$endsWithNewline && !$truncated) {
+			$hunk .= "\\ No newline at end of file\n";
+		}
+
+		return rtrim($hunk, "\n");
+	}
+
+	/**
+	 * Whether the repository exists and has at least one commit. Checked before any git
+	 * call on behalf of the commit dialog: without a repository beside the working tree,
+	 * runGit() passes no --git-dir, and git would go looking for an enclosing repository.
+	 */
+	private function hasHeadCommit(string $repositoryPath): bool {
+		if (!$this->hasRepository($repositoryPath)) {
+			return false;
+		}
+
+		return $this->runGit($repositoryPath, ['rev-parse', '--verify', '--quiet', 'HEAD'])['success'];
+	}
+
+	/**
+	 * Up to $length bytes from the start of a regular file, and whether there was more.
+	 * Null if it isn't a readable regular file.
+	 * @return array{content: string, truncated: bool}|null
+	 */
+	private function readFileHead(string $path, int $length): ?array {
+		if (!is_file($path) || !is_readable($path)) {
+			return null;
+		}
+
+		$handle = @fopen($path, 'rb');
+		if ($handle === false) {
+			return null;
+		}
+
+		$content = '';
+		while (!feof($handle) && strlen($content) < $length) {
+			$chunk = fread($handle, $length - strlen($content));
+			if ($chunk === false) {
+				fclose($handle);
+				return null;
+			}
+			$content .= $chunk;
+		}
+		$truncated = !feof($handle) && fread($handle, 1) !== '';
+		fclose($handle);
+
+		return ['content' => $content, 'truncated' => $truncated];
 	}
 
 	/**

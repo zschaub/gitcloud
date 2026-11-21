@@ -5,6 +5,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-11-20
+
+### Added
+
+- **A diff preview in the commit dialog**, which finishes `#GC-Phase4-7` (Diff/preview). 0.3.1 covered rollback; commit was still blind, with the user typing a message without seeing what they were about to commit.
+  - `CommitDialog.vue`, used by both the dashboard and the Files-app "Add to GitCloud" action, lists each selected text file that differs from its last commit (or was never committed) with a **Show changes** / **Hide changes** toggle (`aria-expanded`, plus an `aria-label` naming the file). The diff runs from the last commit to the file on disk. Each one is fetched only when its toggle is first opened. The list is hidden once the commit succeeds, since it would then show changes that are already committed.
+  - **No toggle for binary files, unchanged files or folders**, following 0.3.1's rule of not offering a button that can only open a "can't show this" note. When the dialog opens it classifies its plain files in one request. Folders aren't classified, so a Files-app commit of a single folder shows no preview, and neither does a selection of more than 50 files, which skips the request entirely. If classification fails, the dialog offers no buttons and committing works exactly as before.
+  - `SnapshotDiff.vue` gained a `working-tree` mode, so the History drawer, the rollback confirmation and the commit dialog all share one renderer. Only the fetch URL and the empty-state and `aria-label` wording differ.
+  - Backend: two read-only routes that take no repository lock.
+    - `GET /apps/gitcloud/working-changes` (`files[]`, at most `ApiController::MAX_WORKING_TREE_PREVIEW_FILES` = 50) maps each file to `text`, `binary` or `unchanged`, keyed by the paths exactly as the dialog sent them. That matters because the Files app sends a leading slash.
+    - `GET /apps/gitcloud/working-diff` (`filePath`) returns the same `{diff, binary, truncated}` shape as `GET /diff`.
+    - Both resolve paths with `commitChanges`' rules: a missing path or one core refuses (`..`) gets a 400, as does one on non-local storage or outside the user's own working tree (group folders, shares, external storages). `/working-changes` skips folders and `/working-diff` rejects them.
+  - `VcsService::getWorkingTreeChanges()` answers every file git already tracks with one `git diff --numstat -z --no-renames HEAD`. A `-` instead of line counts means binary, the same rule as `isBinaryFile()`, and a file that isn't listed is unchanged. `--no-renames` is needed because `diff.renames` is on by default and a rename record has a different `-z` shape. A file git doesn't track yet is binary if a NUL byte appears in its first 8000 bytes, which is git's own heuristic.
+  - `VcsService::getWorkingTreeDiff()` diffs a tracked file with `git diff HEAD -- :(literal)<path>`. For a new file it builds an "everything added" hunk itself, including git's `\ No newline at end of file` marker, rather than using `git diff --no-index`, which exits 1 whenever there are differences and so can't be told apart from a failure. Only the first `MAX_DIFF_LENGTH` bytes of a new file are read, since commit candidates can be as large as the admin size limit allows.
+  - Both methods check that the repository exists and has a `HEAD` before running any git command. Without a repository beside the working tree, `runGit()` passes no `--git-dir`, and git would go looking for an enclosing repository. On a dev install that can be the Nextcloud server checkout itself. Before the first commit, every file is therefore treated as new.
+  - `getSnapshotDiff()`'s binary detection and `MAX_DIFF_LENGTH` truncation moved into a shared private `buildDiffResult()`, so the History drawer and the commit dialog can't drift apart. Its behaviour is unchanged, and its existing tests pass untouched.
+
+Covered by 20 new tests. Eleven are `VcsServiceTest` cases against a real temporary repository:
+- classification of tracked-modified, tracked-unchanged, tracked-binary, untracked-text (including a path with a space), untracked-binary, missing and `..` paths;
+- classification before the first commit;
+- a file named `report-*.txt` classified as unchanged even while its sibling `report-private.txt` has changed;
+- a modified file's diff, which leaves nothing staged;
+- a new file's exact synthesized hunk, including the no-trailing-newline marker;
+- a new file's diff before the repository even exists;
+- the glob-named file's diff never including its sibling;
+- a binary new file flagged with no bytes returned;
+- truncation of both a new file (at a line boundary) and a tracked diff;
+- a `..` path rejected.
+
+Nine are `ApiTest` cases covering both routes:
+- results keyed by the requested paths, with folders skipped;
+- missing parameters and more than 50 files;
+- no user logged in;
+- a path core refuses;
+- a file in a group folder;
+- `/working-diff`'s success path;
+- `/working-diff` rejecting a folder, a `..` path, a remote storage, a group folder and a missing file;
+- a service rejection surfacing as a 400.
+
+The full PHPUnit suite, **226 tests, 587 assertions** (up from 206/519), passes on **all three** servers as `www-data`: `master-stable33-1`, `master-stable34-1` and `master-stable35-1`, each md5-checked against the host first. `composer lint`, `composer cs:check`, `npm run lint`, `npm run typecheck`, `npm run stylelint` and a clean `vite build` all pass, with only the pre-existing `v-html` warnings remaining. `composer openapi` was re-run for the two new routes, a purely additive diff.
+
+### Changed
+
+- **Dev tooling:** a new `build/dev-deploy.sh` updates the local `master-stable33-1`/`34-1`/`35-1` dev containers in one step. It builds the frontend, checks each container's copy of the app against the host by md5 and restarts any whose bind mount is stale, then runs `occ upgrade` when `info.xml`'s version differs from the installed one. `--no-build`, `--restart`, `--force` (disable and re-enable without a version bump) and a list of majors (e.g. `34`) are optional. It isn't part of the app itself.
+
+### Manual verification
+
+- Not driven by the assistant (per AGENTS.md). **For the user to confirm**, in both the dashboard's commit dialog and the Files-app "Add to GitCloud" dialog, in light and dark theme:
+  - **Show changes** appears for an edited text file and for a new (Uncommitted) file, and the diff is correct and coloured. The new file's diff should read as all added.
+  - No **Show changes** for an image, for an unchanged file, or for a folder.
+  - Long lines scroll inside the dialog rather than widening it.
+  - Committing still works with a diff open, and the list disappears after a successful commit.
+
 ## [0.3.1] - 2026-11-20
 
 ### Added

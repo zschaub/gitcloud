@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import NcButton from '@nextcloud/vue/components/NcButton'
 import NcDialog from '@nextcloud/vue/components/NcDialog'
 import NcTextArea from '@nextcloud/vue/components/NcTextArea'
 import NcNoteCard from '@nextcloud/vue/components/NcNoteCard'
@@ -8,6 +9,11 @@ import { generateOcsUrl } from '@nextcloud/router'
 import { extractErrorMessage } from '../utils/ocs'
 import { fileName } from '../utils/path'
 import { useConfirmButtons } from '../composables/useConfirmButtons'
+import SnapshotDiff from './SnapshotDiff.vue'
+
+// Matches ApiController::MAX_WORKING_TREE_PREVIEW_FILES. A larger selection gets no
+// change preview rather than a slow request.
+const MAX_PREVIEW_FILES = 50
 
 const props = defineProps<{
     open: boolean;
@@ -31,6 +37,48 @@ const pendingConfirmation = ref(false)
 const pendingWarningFiles = ref<string[]>([])
 const isConfirming = ref(false)
 
+// What changed in each selected plain file since its last commit, from GET
+// /working-changes: 'text' | 'binary' | 'unchanged'. Only 'text' files get a "Show
+// changes" toggle; folders aren't classified at all. Each diff is fetched only when
+// its toggle is first opened.
+const changeKinds = ref<Record<string, string>>({})
+const expandedFiles = ref<Set<string>>(new Set())
+let changeRequestId = 0
+
+async function loadChangeKinds() {
+	const requestId = ++changeRequestId
+	changeKinds.value = {}
+	const plainFiles = props.files.filter((file) => !props.folders.includes(file))
+	if (plainFiles.length === 0 || plainFiles.length > MAX_PREVIEW_FILES) {
+		return
+	}
+	try {
+		const response = await axios.get(generateOcsUrl('apps/gitcloud/working-changes'), {
+			params: { files: plainFiles },
+		})
+		if (requestId === changeRequestId) {
+			// An empty PHP array is serialised as [] rather than {}.
+			const files = response.data.ocs.data.files
+			changeKinds.value = Array.isArray(files) ? {} : files
+		}
+	} catch {
+		// The preview is optional: without it the dialog simply offers no "Show changes"
+		// buttons, and committing works exactly as before.
+	}
+}
+
+const previewableFiles = computed(() => props.files.filter((file) => changeKinds.value[file] === 'text'))
+
+function toggleChanges(file: string) {
+	const next = new Set(expandedFiles.value)
+	if (next.has(file)) {
+		next.delete(file)
+	} else {
+		next.add(file)
+	}
+	expandedFiles.value = next
+}
+
 watch(
 	() => props.open,
 	(isOpen) => {
@@ -41,6 +89,11 @@ watch(
 			warnings.value = []
 			pendingConfirmation.value = false
 			pendingWarningFiles.value = []
+			expandedFiles.value = new Set()
+			loadChangeKinds()
+		} else {
+			changeRequestId++
+			changeKinds.value = {}
 		}
 	},
 )
@@ -162,6 +215,21 @@ const confirmButtons = useConfirmButtons({
 				</span>
 			</div>
 
+			<ul v-if="previewableFiles.length > 0 && status !== 'success'" class="commit-dialog__previews">
+				<li v-for="file in previewableFiles" :key="file" class="commit-dialog__preview">
+					<div class="commit-dialog__preview-header">
+						<span class="commit-dialog__preview-name">{{ fileName(file) }}</span>
+						<NcButton variant="tertiary"
+							:aria-expanded="expandedFiles.has(file) ? 'true' : 'false'"
+							:aria-label="`${expandedFiles.has(file) ? 'Hide' : 'Show'} changes to ${fileName(file)}`"
+							@click="toggleChanges(file)">
+							{{ expandedFiles.has(file) ? "Hide changes" : "Show changes" }}
+						</NcButton>
+					</div>
+					<SnapshotDiff v-if="expandedFiles.has(file)" :file-path="file" working-tree />
+				</li>
+			</ul>
+
 			<NcTextArea
 				:model-value="message"
 				label="Commit message"
@@ -226,6 +294,33 @@ const confirmButtons = useConfirmButtons({
     border: 1px solid var(--color-border);
     border-radius: 6px;
     padding: 4px 9px;
+}
+
+.commit-dialog__previews {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.commit-dialog__preview {
+    min-width: 0;
+}
+
+.commit-dialog__preview-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.commit-dialog__preview-name {
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .commit-dialog__result {

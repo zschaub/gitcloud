@@ -33,6 +33,13 @@ use OCP\IUserSession;
  * @psalm-suppress UnusedClass
  */
 class ApiController extends OCSController {
+	/**
+	 * Most files the commit dialog's change preview classifies at once. A larger
+	 * selection (e.g. a big Files-app multi-select) gets no preview rather than a slow
+	 * request; the dialog applies the same limit before asking.
+	 */
+	public const MAX_WORKING_TREE_PREVIEW_FILES = 50;
+
 	public function __construct(
 		string $appName,
 		IRequest $request,
@@ -727,6 +734,204 @@ class ApiController extends OCSController {
 			],
 			Http::STATUS_OK,
 		);
+	}
+
+	/**
+	 * Classifies each selected file for the commit dialog's "Show changes" preview by
+	 * comparing it on disk with its last commit. Folders are skipped. Read-only.
+	 *
+	 * @param list<string> $files File paths, relative to the user's storage, as the commit dialog holds them.
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, files: array<string, string>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 *
+	 * 200: Each file mapped to "text", "binary" or "unchanged"; files that can't be compared are left out.
+	 * 400: Missing or invalid data.
+	 * 401: No user is logged in.
+	 */
+	#[NoAdminRequired]
+	#[ApiRoute(verb: 'GET', url: '/working-changes')]
+	public function getWorkingTreeChanges(array $files = []): DataResponse {
+		$files = array_values(array_filter($files, static fn ($file): bool => is_string($file) && $file !== ''));
+		if ($files === []) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => 'Missing file paths.',
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		if (count($files) > self::MAX_WORKING_TREE_PREVIEW_FILES) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => sprintf('Too many files to preview (maximum %d).', self::MAX_WORKING_TREE_PREVIEW_FILES),
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		$userFolder = $this->getUserFolderOrErrorResponse();
+		if ($userFolder instanceof DataResponse) {
+			return $userFolder;
+		}
+
+		$repositoryPath = $this->getRepositoryPathOrErrorResponse($userFolder);
+		if ($repositoryPath instanceof DataResponse) {
+			return $repositoryPath;
+		}
+
+		// Relative path => the path as the dialog sent it, so the response can be keyed by
+		// what the dialog looks its chips up by (the Files app sends a leading slash).
+		$requestPathsByRelativePath = [];
+		foreach ($files as $filePath) {
+			$node = $this->resolveWorkingTreeNodeOrErrorResponse($userFolder, $filePath);
+			if ($node instanceof DataResponse) {
+				return $node;
+			}
+			if ($node instanceof Folder) {
+				continue;
+			}
+			$requestPathsByRelativePath[ltrim($userFolder->getRelativePath($node->getPath()), '/')] = $filePath;
+		}
+
+		$kinds = $this->vcsService->getWorkingTreeChanges($repositoryPath, array_map('strval', array_keys($requestPathsByRelativePath)));
+
+		$result = [];
+		foreach ($kinds as $relativePath => $kind) {
+			$requestPath = $requestPathsByRelativePath[(string)$relativePath] ?? null;
+			if ($requestPath !== null) {
+				$result[$requestPath] = $kind;
+			}
+		}
+
+		return new DataResponse(
+			[
+				'status' => 'success',
+				'files' => $result,
+			],
+			Http::STATUS_OK,
+		);
+	}
+
+	/**
+	 * Returns a unified diff of a file on disk against its last commit, for the commit
+	 * dialog's "Show changes" preview. A file never committed reads as everything added.
+	 * Read-only.
+	 *
+	 * @param string $filePath File path, relative to the user's storage.
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, message: string, diff: string, binary: bool, truncated: bool}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 *
+	 * 200: Diff computed (possibly empty, binary or truncated).
+	 * 400: Missing or invalid data, or the diff could not be computed.
+	 * 401: No user is logged in.
+	 */
+	#[NoAdminRequired]
+	#[ApiRoute(verb: 'GET', url: '/working-diff')]
+	public function getWorkingTreeDiff(string $filePath = ''): DataResponse {
+		if ($filePath === '') {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => 'Missing file path.',
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		$userFolder = $this->getUserFolderOrErrorResponse();
+		if ($userFolder instanceof DataResponse) {
+			return $userFolder;
+		}
+
+		$repositoryPath = $this->getRepositoryPathOrErrorResponse($userFolder);
+		if ($repositoryPath instanceof DataResponse) {
+			return $repositoryPath;
+		}
+
+		$node = $this->resolveWorkingTreeNodeOrErrorResponse($userFolder, $filePath);
+		if ($node instanceof DataResponse) {
+			return $node;
+		}
+		if ($node instanceof Folder) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => 'Changes can only be shown for a single file, not a folder.',
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		$result = $this->vcsService->getWorkingTreeDiff(
+			$repositoryPath,
+			ltrim($userFolder->getRelativePath($node->getPath()), '/'),
+		);
+
+		if (!$result['success']) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => $result['message'],
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		return new DataResponse(
+			[
+				'status' => 'success',
+				'message' => $result['message'],
+				'diff' => $result['diff'] ?? '',
+				'binary' => $result['binary'] ?? false,
+				'truncated' => $result['truncated'] ?? false,
+			],
+			Http::STATUS_OK,
+		);
+	}
+
+	/**
+	 * Resolves a path for the commit-dialog preview endpoints with the same rules
+	 * commitChanges() applies: it must exist, be on local storage, and be inside the
+	 * user's own working tree - otherwise the matching 400.
+	 */
+	private function resolveWorkingTreeNodeOrErrorResponse(Folder $userFolder, string $filePath): Node|DataResponse {
+		try {
+			$node = $userFolder->get($filePath);
+		} catch (NotFoundException|NotPermittedException) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => sprintf('File not found: %s', $filePath),
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		if (!$node->getStorage()->isLocal()) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => sprintf('File is not on local storage: %s', $filePath),
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		if (!WorkingTree::contains($node, $userFolder)) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => sprintf(
+						'GitCloud can only track files in your personal files - group folders, shared folders and external storages are not supported: %s',
+						$filePath,
+					),
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		return $node;
 	}
 
 	/**

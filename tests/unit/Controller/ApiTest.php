@@ -2428,4 +2428,200 @@ final class ApiTest extends TestCase {
 		$this->assertEquals(200, $response->getStatus());
 		$this->assertFalse($response->getData()['binary']);
 	}
+
+	/**
+	 * A logged-in "testuser" whose user folder resolves each path in $nodes, and a
+	 * controller over it.
+	 * @param array<string, Node|\Throwable> $nodes
+	 */
+	private function workingTreeController(array $nodes, VcsService $vcsService): ApiController {
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('testuser');
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn($user);
+
+		$userFolder = $this->createMock(Folder::class);
+		$userFolder->method('getStorage')->willReturn($this->workingTreeHomeStorage());
+		$userFolder->method('get')->willReturnCallback(function (string $path) use ($nodes): Node {
+			$node = $nodes[$path] ?? new NotFoundException();
+			if ($node instanceof \Throwable) {
+				throw $node;
+			}
+			return $node;
+		});
+		$userFolder->method('getRelativePath')->willReturnCallback(
+			static fn (string $path): string => substr($path, strlen('/testuser/files')),
+		);
+
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$rootFolder->method('getUserFolder')->with('testuser')->willReturn($userFolder);
+
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+
+		return new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+	}
+
+	/**
+	 * @param class-string<Node> $class
+	 */
+	private function workingTreeNode(string $relativePath, string $class = Node::class, ?IStorage $storage = null): Node {
+		$node = $this->createMock($class);
+		$node->method('getPath')->willReturn('/testuser/files/' . $relativePath);
+		$node->method('getStorage')->willReturn($storage ?? $this->workingTreeHomeStorage());
+		return $node;
+	}
+
+	private ?IStorage $workingTreeHomeStorage = null;
+
+	/** The user's home storage, shared by the user folder and every node on it. */
+	private function workingTreeHomeStorage(): IStorage {
+		if ($this->workingTreeHomeStorage === null) {
+			$this->workingTreeHomeStorage = $this->createMock(IStorage::class);
+			$this->workingTreeHomeStorage->method('isLocal')->willReturn(true);
+			$this->workingTreeHomeStorage->method('getId')->willReturn('home::testuser');
+		}
+		return $this->workingTreeHomeStorage;
+	}
+
+	public function testGetWorkingTreeChangesKeysTheServiceResultByTheRequestedPathsAndSkipsFolders(): void {
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->once())
+			->method('getWorkingTreeChanges')
+			->with('/data/testuser/files', ['notes/a.txt', 'notes/b.png'])
+			->willReturn(['notes/a.txt' => VcsService::WORKING_TREE_TEXT, 'notes/b.png' => VcsService::WORKING_TREE_BINARY]);
+
+		$controller = $this->workingTreeController([
+			'/notes/a.txt' => $this->workingTreeNode('notes/a.txt'),
+			'notes/b.png' => $this->workingTreeNode('notes/b.png'),
+			'/notes/sub' => $this->workingTreeNode('notes/sub', Folder::class),
+		], $vcsService);
+
+		$response = $controller->getWorkingTreeChanges(['/notes/a.txt', 'notes/b.png', '/notes/sub']);
+
+		$this->assertEquals(200, $response->getStatus());
+		$this->assertSame([
+			'status' => 'success',
+			'files' => ['/notes/a.txt' => 'text', 'notes/b.png' => 'binary'],
+		], $response->getData());
+	}
+
+	public function testGetWorkingTreeChangesFailsWithoutFilesOrWithTooMany(): void {
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->never())->method('getWorkingTreeChanges');
+
+		$controller = new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $this->createMock(IUserSession::class), $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$this->assertEquals(400, $controller->getWorkingTreeChanges([])->getStatus());
+		$tooMany = array_map(static fn (int $i): string => "file$i.txt", range(1, ApiController::MAX_WORKING_TREE_PREVIEW_FILES + 1));
+		$this->assertEquals(400, $controller->getWorkingTreeChanges($tooMany)->getStatus());
+	}
+
+	public function testGetWorkingTreeChangesFailsWhenNoUserIsLoggedIn(): void {
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn(null);
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->never())->method('getWorkingTreeChanges');
+
+		$controller = new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $userSession, $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$this->assertEquals(401, $controller->getWorkingTreeChanges(['file1.txt'])->getStatus());
+	}
+
+	public function testGetWorkingTreeChangesReturnsBadRequestForAPathCoreRefuses(): void {
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->never())->method('getWorkingTreeChanges');
+
+		$controller = $this->workingTreeController(['../../etc/passwd' => new NotPermittedException()], $vcsService);
+
+		$response = $controller->getWorkingTreeChanges(['../../etc/passwd']);
+
+		$this->assertEquals(400, $response->getStatus());
+		$this->assertSame('File not found: ../../etc/passwd', $response->getData()['message']);
+	}
+
+	public function testGetWorkingTreeChangesRejectsAFileOutsideTheWorkingTree(): void {
+		$groupFolderStorage = $this->createMock(IStorage::class);
+		$groupFolderStorage->method('isLocal')->willReturn(true);
+		$groupFolderStorage->method('getId')->willReturn('local::/data/__groupfolders/1/');
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->never())->method('getWorkingTreeChanges');
+
+		$controller = $this->workingTreeController([
+			'Team/report.md' => $this->workingTreeNode('Team/report.md', Node::class, $groupFolderStorage),
+		], $vcsService);
+
+		$response = $controller->getWorkingTreeChanges(['Team/report.md']);
+
+		$this->assertEquals(400, $response->getStatus());
+		$this->assertStringContainsString('group folders, shared folders and external storages are not supported: Team/report.md', $response->getData()['message']);
+	}
+
+	public function testGetWorkingTreeDiffReturnsTheServiceDiff(): void {
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->once())
+			->method('getWorkingTreeDiff')
+			->with('/data/testuser/files', 'notes/a.txt')
+			->willReturn(['success' => true, 'message' => '', 'diff' => "@@ -1 +1 @@\n-old\n+new", 'binary' => false, 'truncated' => false]);
+
+		$controller = $this->workingTreeController(['/notes/a.txt' => $this->workingTreeNode('notes/a.txt')], $vcsService);
+
+		$response = $controller->getWorkingTreeDiff('/notes/a.txt');
+
+		$this->assertEquals(200, $response->getStatus());
+		$this->assertSame([
+			'status' => 'success',
+			'message' => '',
+			'diff' => "@@ -1 +1 @@\n-old\n+new",
+			'binary' => false,
+			'truncated' => false,
+		], $response->getData());
+	}
+
+	public function testGetWorkingTreeDiffFailsWithoutFilePathOrWhenNoUserIsLoggedIn(): void {
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn(null);
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->never())->method('getWorkingTreeDiff');
+
+		$controller = new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $userSession, $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$this->assertEquals(400, $controller->getWorkingTreeDiff('')->getStatus());
+		$this->assertEquals(401, $controller->getWorkingTreeDiff('file1.txt')->getStatus());
+	}
+
+	public function testGetWorkingTreeDiffRejectsAFolderAPathCoreRefusesAndAFileOutsideTheWorkingTree(): void {
+		$remoteStorage = $this->createMock(IStorage::class);
+		$remoteStorage->method('isLocal')->willReturn(false);
+
+		$groupFolderStorage = $this->createMock(IStorage::class);
+		$groupFolderStorage->method('isLocal')->willReturn(true);
+		$groupFolderStorage->method('getId')->willReturn('local::/data/__groupfolders/1/');
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->never())->method('getWorkingTreeDiff');
+
+		$controller = $this->workingTreeController([
+			'notes' => $this->workingTreeNode('notes', Folder::class),
+			'..' => new NotPermittedException(),
+			'External/a.txt' => $this->workingTreeNode('External/a.txt', Node::class, $remoteStorage),
+			'Team/report.md' => $this->workingTreeNode('Team/report.md', Node::class, $groupFolderStorage),
+		], $vcsService);
+
+		foreach (['notes', '..', 'External/a.txt', 'Team/report.md', 'missing.txt'] as $path) {
+			$this->assertEquals(400, $controller->getWorkingTreeDiff($path)->getStatus(), $path);
+		}
+	}
+
+	public function testGetWorkingTreeDiffReturnsBadRequestWhenTheServiceRejectsIt(): void {
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('getWorkingTreeDiff')->willReturn(['success' => false, 'message' => 'The file could not be read.']);
+
+		$controller = $this->workingTreeController(['a.txt' => $this->workingTreeNode('a.txt')], $vcsService);
+
+		$response = $controller->getWorkingTreeDiff('a.txt');
+
+		$this->assertEquals(400, $response->getStatus());
+		$this->assertSame(['status' => 'error', 'message' => 'The file could not be read.'], $response->getData());
+	}
 }

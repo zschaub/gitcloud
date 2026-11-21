@@ -2071,4 +2071,146 @@ final class VcsServiceTest extends TestCase {
 
 		$this->assertFalse($service->isBinaryFile($this->tmpRepoPath, [$this->diffSnapshot(1, 'image.bin', 'abc1234')]));
 	}
+
+	public function testGetWorkingTreeChangesClassifiesEachFileAgainstTheLastCommit(): void {
+		$this->initDiffTestRepository();
+		$this->commitFile('unchanged.txt', "same\n");
+		$this->commitFile('modified.txt', "before\n");
+		$this->commitFile('image.bin', "\x00\x01\x02binary");
+		file_put_contents($this->tmpRepoPath . '/modified.txt', "after\n");
+		file_put_contents($this->tmpRepoPath . '/image.bin', "\x00\x03\x04binary");
+		file_put_contents($this->tmpRepoPath . '/new note.txt', "brand new\n");
+		file_put_contents($this->tmpRepoPath . '/new.bin', "\x00\x05");
+
+		$result = $this->diffService([])->getWorkingTreeChanges($this->tmpRepoPath, [
+			'unchanged.txt', 'modified.txt', 'image.bin', 'new note.txt', 'new.bin', 'missing.txt', '../escape.txt',
+		]);
+
+		$this->assertSame([
+			'unchanged.txt' => VcsService::WORKING_TREE_UNCHANGED,
+			'modified.txt' => VcsService::WORKING_TREE_TEXT,
+			'image.bin' => VcsService::WORKING_TREE_BINARY,
+			'new note.txt' => VcsService::WORKING_TREE_TEXT,
+			'new.bin' => VcsService::WORKING_TREE_BINARY,
+		], $result);
+	}
+
+	public function testGetWorkingTreeChangesTreatsEveryFileAsNewBeforeTheFirstCommit(): void {
+		$this->tmpRepoPath = $this->createWorkingTree();
+		file_put_contents($this->tmpRepoPath . '/notes.txt', "hello\n");
+		file_put_contents($this->tmpRepoPath . '/image.bin', "\x00\x01");
+
+		$result = $this->diffService([])->getWorkingTreeChanges($this->tmpRepoPath, ['notes.txt', 'image.bin']);
+
+		$this->assertSame(['notes.txt' => VcsService::WORKING_TREE_TEXT, 'image.bin' => VcsService::WORKING_TREE_BINARY], $result);
+	}
+
+	public function testGetWorkingTreeChangesOnlyLooksAtTheRequestedFileWhenItsNameContainsAGlobCharacter(): void {
+		$this->initDiffTestRepository();
+		file_put_contents($this->tmpRepoPath . '/report-private.txt', "secret v1\n");
+		$this->commitFile('report-*.txt', "glob v1\n");
+		file_put_contents($this->tmpRepoPath . '/report-private.txt', "secret v2\n");
+
+		$result = $this->diffService([])->getWorkingTreeChanges($this->tmpRepoPath, ['report-*.txt']);
+
+		$this->assertSame(['report-*.txt' => VcsService::WORKING_TREE_UNCHANGED], $result);
+	}
+
+	public function testGetWorkingTreeDiffShowsWhatChangedSinceTheLastCommit(): void {
+		$this->initDiffTestRepository();
+		$this->commitFile('notes.txt', "line one\nline two\n");
+		file_put_contents($this->tmpRepoPath . '/notes.txt', "line one\nline 2\n");
+
+		$result = $this->diffService([])->getWorkingTreeDiff($this->tmpRepoPath, 'notes.txt');
+
+		$this->assertTrue($result['success']);
+		$this->assertFalse($result['binary']);
+		$this->assertStringContainsString("-line two\n+line 2", $result['diff']);
+		// Read-only: nothing is staged.
+		$staged = [];
+		exec($this->gitCommand() . ' diff --cached --name-only', $staged);
+		$this->assertSame([], $staged);
+	}
+
+	public function testGetWorkingTreeDiffShowsEverythingAddedForANewFile(): void {
+		$this->initDiffTestRepository();
+		$this->commitFile('other.txt', "x\n");
+		file_put_contents($this->tmpRepoPath . '/new.txt', "first\nsecond");
+
+		$result = $this->diffService([])->getWorkingTreeDiff($this->tmpRepoPath, 'new.txt');
+
+		$this->assertTrue($result['success']);
+		$this->assertSame("@@ -0,0 +1,2 @@\n+first\n+second\n\\ No newline at end of file", $result['diff']);
+		$this->assertFalse($result['truncated']);
+	}
+
+	public function testGetWorkingTreeDiffWorksBeforeTheRepositoryExists(): void {
+		$this->tmpRepoPath = $this->createWorkingTree();
+		file_put_contents($this->tmpRepoPath . '/new.txt', "hello\n");
+
+		$result = $this->diffService([])->getWorkingTreeDiff($this->tmpRepoPath, 'new.txt');
+
+		$this->assertTrue($result['success']);
+		$this->assertSame("@@ -0,0 +1,1 @@\n+hello", $result['diff']);
+	}
+
+	public function testGetWorkingTreeDiffOnlyComparesTheRequestedFileWhenItsNameContainsAGlobCharacter(): void {
+		$this->initDiffTestRepository();
+		file_put_contents($this->tmpRepoPath . '/report-private.txt', "secret v1\n");
+		$this->commitFile('report-*.txt', "glob v1\n");
+		file_put_contents($this->tmpRepoPath . '/report-*.txt', "glob v2\n");
+		file_put_contents($this->tmpRepoPath . '/report-private.txt', "secret v2\n");
+
+		$result = $this->diffService([])->getWorkingTreeDiff($this->tmpRepoPath, 'report-*.txt');
+
+		$this->assertTrue($result['success']);
+		$this->assertStringContainsString('+glob v2', $result['diff']);
+		$this->assertStringNotContainsString('secret', $result['diff']);
+	}
+
+	public function testGetWorkingTreeDiffFlagsABinaryNewFile(): void {
+		$this->initDiffTestRepository();
+		file_put_contents($this->tmpRepoPath . '/image.bin', "\x00\x01\x02binary");
+
+		$result = $this->diffService([])->getWorkingTreeDiff($this->tmpRepoPath, 'image.bin');
+
+		$this->assertTrue($result['success']);
+		$this->assertTrue($result['binary']);
+		$this->assertSame('', $result['diff']);
+	}
+
+	public function testGetWorkingTreeDiffTruncatesAnOverlongNewFileAtALineBoundary(): void {
+		$this->initDiffTestRepository();
+		$line = str_repeat('x', 99) . "\n";
+		file_put_contents($this->tmpRepoPath . '/big.txt', str_repeat($line, (int)(VcsService::MAX_DIFF_LENGTH / 100) + 500));
+
+		$result = $this->diffService([])->getWorkingTreeDiff($this->tmpRepoPath, 'big.txt');
+
+		$this->assertTrue($result['success']);
+		$this->assertTrue($result['truncated']);
+		$this->assertLessThanOrEqual(VcsService::MAX_DIFF_LENGTH, strlen($result['diff']));
+		$this->assertStringEndsWith('+' . str_repeat('x', 99), $result['diff']);
+	}
+
+	public function testGetWorkingTreeDiffTruncatesAnOverlongTrackedDiff(): void {
+		$this->initDiffTestRepository();
+		$this->commitFile('big.txt', "start\n");
+		$line = str_repeat('x', 99) . "\n";
+		file_put_contents($this->tmpRepoPath . '/big.txt', str_repeat($line, (int)(VcsService::MAX_DIFF_LENGTH / 100) + 500));
+
+		$result = $this->diffService([])->getWorkingTreeDiff($this->tmpRepoPath, 'big.txt');
+
+		$this->assertTrue($result['success']);
+		$this->assertTrue($result['truncated']);
+		$this->assertLessThanOrEqual(VcsService::MAX_DIFF_LENGTH, strlen($result['diff']));
+	}
+
+	public function testGetWorkingTreeDiffRejectsAPathOutsideTheRepository(): void {
+		$this->initDiffTestRepository();
+
+		$result = $this->diffService([])->getWorkingTreeDiff($this->tmpRepoPath, '../gitcloud/config');
+
+		$this->assertFalse($result['success']);
+		$this->assertSame('No valid file selected.', $result['message']);
+	}
 }

@@ -6,15 +6,22 @@ import { generateOcsUrl } from '@nextcloud/router'
 import { extractErrorMessage } from '../utils/ocs'
 
 /**
- * Read-only unified diff for one snapshot, fetched from GET /diff.
- * "parent" shows what the snapshot changed; "current" shows what rolling back to it
- * would change on disk.
+ * Read-only unified diff, in one of two modes:
+ * - a snapshot (GET /diff): "parent" shows what the snapshot changed; "current" shows
+ *   what rolling back to it would change on disk;
+ * - `workingTree` (GET /working-diff): what changed in the file on disk since its last
+ *   commit, for the commit dialog's preview.
  */
-const props = defineProps<{
+const props = withDefaults(defineProps<{
     filePath: string;
-    snapshotId: number;
-    against: 'parent' | 'current';
-}>()
+    snapshotId?: number;
+    against?: 'parent' | 'current';
+    workingTree?: boolean;
+}>(), {
+	snapshotId: 0,
+	against: 'parent',
+	workingTree: false,
+})
 
 interface DiffLine {
     kind: 'add' | 'remove' | 'hunk' | 'context' | 'note';
@@ -34,21 +41,25 @@ async function loadDiff() {
 	binary.value = false
 	truncated.value = false
 	try {
-		const response = await axios.get(generateOcsUrl('apps/gitcloud/diff'), {
-			params: { filePath: props.filePath, snapshotId: props.snapshotId, against: props.against },
-		})
+		const response = props.workingTree
+			? await axios.get(generateOcsUrl('apps/gitcloud/working-diff'), {
+				params: { filePath: props.filePath },
+			})
+			: await axios.get(generateOcsUrl('apps/gitcloud/diff'), {
+				params: { filePath: props.filePath, snapshotId: props.snapshotId, against: props.against },
+			})
 		const data = response.data.ocs.data
 		rawDiff.value = data.diff
 		binary.value = data.binary
 		truncated.value = data.truncated
 	} catch (error) {
-		loadError.value = extractErrorMessage(error, 'Failed to load the changes for this snapshot.')
+		loadError.value = extractErrorMessage(error, props.workingTree ? 'Failed to load the changes to this file.' : 'Failed to load the changes for this snapshot.')
 	} finally {
 		isLoading.value = false
 	}
 }
 
-watch(() => [props.filePath, props.snapshotId, props.against], loadDiff, { immediate: true })
+watch(() => [props.filePath, props.snapshotId, props.against, props.workingTree], loadDiff, { immediate: true })
 
 // git's file headers (diff --git, index, ---/+++, mode lines) are noise here: the drawer
 // already names the file, so rendering starts at the first hunk.
@@ -77,6 +88,20 @@ const lines = computed<DiffLine[]>(() => {
 })
 
 const isEmpty = computed(() => !binary.value && lines.value.length === 0)
+
+const emptyMessage = computed(() => {
+	if (props.workingTree) {
+		return 'No changes since the last commit.'
+	}
+	return props.against === 'current' ? 'The file already matches this snapshot.' : 'No content changes in this snapshot.'
+})
+
+const codeLabel = computed(() => {
+	if (props.workingTree) {
+		return 'Changes since the last commit'
+	}
+	return props.against === 'current' ? 'Changes a rollback would make' : 'Changes in this snapshot'
+})
 </script>
 
 <template>
@@ -94,11 +119,11 @@ const isEmpty = computed(() => !binary.value && lines.value.length === 0)
 			This is a binary file, so its changes can't be shown as text.
 		</p>
 		<p v-else-if="isEmpty" class="snapshot-diff__notice" role="status">
-			{{ against === 'current' ? 'The file already matches this snapshot.' : 'No content changes in this snapshot.' }}
+			{{ emptyMessage }}
 		</p>
 		<template v-else>
 			<!-- eslint-disable-next-line vuejs-accessibility/no-noninteractive-tabindex -- scrollable region must be keyboard-scrollable -->
-			<pre class="snapshot-diff__code" tabindex="0" :aria-label="against === 'current' ? 'Changes a rollback would make' : 'Changes in this snapshot'"><span
+			<pre class="snapshot-diff__code" tabindex="0" :aria-label="codeLabel"><span
 				v-for="(line, index) in lines"
 				:key="index"
 				class="snapshot-diff__line"
