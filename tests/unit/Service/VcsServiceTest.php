@@ -1813,4 +1813,262 @@ final class VcsServiceTest extends TestCase {
 
 		$this->assertSame(VcsService::MAX_COMMIT_MESSAGE_LENGTH, mb_strlen($snapshot->getMessage()));
 	}
+
+	/**
+	 * Commits $content to $path in the test repository and returns the new commit hash.
+	 */
+	private function commitFile(string $path, string $content): string {
+		$fullPath = $this->tmpRepoPath . '/' . $path;
+		if (!is_dir(dirname($fullPath))) {
+			mkdir(dirname($fullPath), 0755, true);
+		}
+		file_put_contents($fullPath, $content);
+		exec($this->gitCommand() . ' add -A');
+		exec($this->gitCommand() . ' commit -q -m ' . escapeshellarg('commit ' . $path));
+		$headOutput = [];
+		exec($this->gitCommand() . ' rev-parse HEAD', $headOutput);
+
+		return trim($headOutput[0]);
+	}
+
+	private function initDiffTestRepository(): void {
+		$this->tmpRepoPath = $this->createWorkingTree();
+		exec($this->gitInitCommand());
+		exec($this->gitCommand() . ' config user.email "test@example.com"');
+		exec($this->gitCommand() . ' config user.name "Test"');
+	}
+
+	private function diffSnapshot(int $id, string $path, string $hash, ?int $parentId = null, string $status = 'committed', string $userId = 'testuser'): Snapshot {
+		$snapshot = new Snapshot();
+		$snapshot->setId($id);
+		$snapshot->setUserId($userId);
+		$snapshot->setFilePath($path);
+		$snapshot->setCommitHash($hash);
+		$snapshot->setParentSnapshotId($parentId);
+		$snapshot->setStatus($status);
+
+		return $snapshot;
+	}
+
+	/**
+	 * @param array<int, Snapshot> $snapshotsById
+	 */
+	private function diffService(array $snapshotsById): VcsService {
+		$snapshotMapper = $this->createMock(SnapshotMapper::class);
+		$snapshotMapper->method('find')->willReturnCallback(function (int $id, string $userId) use ($snapshotsById): Snapshot {
+			if (!isset($snapshotsById[$id]) || $snapshotsById[$id]->getUserId() !== $userId) {
+				throw new DoesNotExistException('not found');
+			}
+			return $snapshotsById[$id];
+		});
+		$snapshotMapper->expects($this->never())->method('insert');
+
+		return new VcsService($this->createMock(LoggerInterface::class), $snapshotMapper, $this->createMock(ITimeFactory::class));
+	}
+
+	public function testGetSnapshotDiffAgainstParentShowsWhatTheSnapshotChanged(): void {
+		$this->initDiffTestRepository();
+		$firstHash = $this->commitFile('notes.txt', "line one\nline two\n");
+		$secondHash = $this->commitFile('notes.txt', "line one\nline 2\n");
+
+		$service = $this->diffService([
+			1 => $this->diffSnapshot(1, 'notes.txt', $firstHash),
+			2 => $this->diffSnapshot(2, 'notes.txt', $secondHash, 1),
+		]);
+
+		$result = $service->getSnapshotDiff($this->tmpRepoPath, 'notes.txt', 2, VcsService::DIFF_AGAINST_PARENT, 'testuser');
+
+		$this->assertTrue($result['success']);
+		$this->assertFalse($result['binary']);
+		$this->assertFalse($result['truncated']);
+		$this->assertStringContainsString("-line two\n+line 2", $result['diff']);
+		$this->assertStringNotContainsString('-line one', $result['diff']);
+	}
+
+	public function testGetSnapshotDiffAgainstParentShowsEverythingAddedForAFirstSnapshot(): void {
+		$this->initDiffTestRepository();
+		$hash = $this->commitFile('notes.txt', "hello\n");
+
+		$service = $this->diffService([1 => $this->diffSnapshot(1, 'notes.txt', $hash)]);
+
+		$result = $service->getSnapshotDiff($this->tmpRepoPath, 'notes.txt', 1, VcsService::DIFF_AGAINST_PARENT, 'testuser');
+
+		$this->assertTrue($result['success']);
+		$this->assertStringContainsString('+hello', $result['diff']);
+	}
+
+	public function testGetSnapshotDiffAgainstParentFollowsARenameInsteadOfShowingTheWholeFileAsNew(): void {
+		$this->initDiffTestRepository();
+		$firstHash = $this->commitFile('old.txt', "kept\nchanged\n");
+		rename($this->tmpRepoPath . '/old.txt', $this->tmpRepoPath . '/new.txt');
+		$secondHash = $this->commitFile('new.txt', "kept\nedited\n");
+
+		$service = $this->diffService([
+			1 => $this->diffSnapshot(1, 'old.txt', $firstHash),
+			2 => $this->diffSnapshot(2, 'new.txt', $secondHash, 1),
+		]);
+
+		$result = $service->getSnapshotDiff($this->tmpRepoPath, 'new.txt', 2, VcsService::DIFF_AGAINST_PARENT, 'testuser');
+
+		$this->assertTrue($result['success']);
+		$this->assertStringContainsString("-changed\n+edited", $result['diff']);
+		$this->assertStringNotContainsString('+kept', $result['diff']);
+	}
+
+	public function testGetSnapshotDiffAgainstParentShowsEverythingRemovedForADeletionSnapshot(): void {
+		$this->initDiffTestRepository();
+		$firstHash = $this->commitFile('notes.txt', "goodbye\n");
+		unlink($this->tmpRepoPath . '/notes.txt');
+		exec($this->gitCommand() . ' add -A');
+		exec($this->gitCommand() . ' commit -q -m "delete"');
+		$headOutput = [];
+		exec($this->gitCommand() . ' rev-parse HEAD', $headOutput);
+
+		$service = $this->diffService([
+			1 => $this->diffSnapshot(1, 'notes.txt', $firstHash),
+			2 => $this->diffSnapshot(2, 'notes.txt', trim($headOutput[0]), 1, 'deleted'),
+		]);
+
+		$result = $service->getSnapshotDiff($this->tmpRepoPath, 'notes.txt', 2, VcsService::DIFF_AGAINST_PARENT, 'testuser');
+
+		$this->assertTrue($result['success']);
+		$this->assertStringContainsString('-goodbye', $result['diff']);
+	}
+
+	public function testGetSnapshotDiffAgainstCurrentShowsWhatARollbackWouldChange(): void {
+		$this->initDiffTestRepository();
+		$firstHash = $this->commitFile('notes.txt', "original\n");
+		$this->commitFile('notes.txt', "committed later\n");
+		file_put_contents($this->tmpRepoPath . '/notes.txt', "uncommitted edit\n");
+
+		$service = $this->diffService([1 => $this->diffSnapshot(1, 'notes.txt', $firstHash)]);
+
+		$result = $service->getSnapshotDiff($this->tmpRepoPath, 'notes.txt', 1, VcsService::DIFF_AGAINST_CURRENT, 'testuser');
+
+		$this->assertTrue($result['success']);
+		// From the file as it is on disk now, to the snapshot's content.
+		$this->assertStringContainsString("-uncommitted edit\n+original", $result['diff']);
+		// Read-only: nothing on disk changes.
+		$this->assertSame("uncommitted edit\n", file_get_contents($this->tmpRepoPath . '/notes.txt'));
+	}
+
+	public function testGetSnapshotDiffAgainstCurrentOnlyComparesTheRequestedFileWhenItsNameContainsAGlobCharacter(): void {
+		$this->initDiffTestRepository();
+		file_put_contents($this->tmpRepoPath . '/report-private.txt', "secret v1\n");
+		$firstHash = $this->commitFile('report-*.txt', "glob v1\n");
+		file_put_contents($this->tmpRepoPath . '/report-*.txt', "glob v2\n");
+		file_put_contents($this->tmpRepoPath . '/report-private.txt', "secret v2\n");
+
+		$service = $this->diffService([1 => $this->diffSnapshot(1, 'report-*.txt', $firstHash)]);
+
+		$result = $service->getSnapshotDiff($this->tmpRepoPath, 'report-*.txt', 1, VcsService::DIFF_AGAINST_CURRENT, 'testuser');
+
+		$this->assertTrue($result['success']);
+		$this->assertStringContainsString('+glob v1', $result['diff']);
+		$this->assertStringNotContainsString('secret', $result['diff']);
+	}
+
+	public function testGetSnapshotDiffFlagsABinaryFileInsteadOfReturningItsBytes(): void {
+		$this->initDiffTestRepository();
+		$firstHash = $this->commitFile('image.bin', "\x00\x01\x02binary");
+		$secondHash = $this->commitFile('image.bin', "\x00\x03\x04binary");
+
+		$service = $this->diffService([
+			1 => $this->diffSnapshot(1, 'image.bin', $firstHash),
+			2 => $this->diffSnapshot(2, 'image.bin', $secondHash, 1),
+		]);
+
+		$result = $service->getSnapshotDiff($this->tmpRepoPath, 'image.bin', 2, VcsService::DIFF_AGAINST_PARENT, 'testuser');
+
+		$this->assertTrue($result['success']);
+		$this->assertTrue($result['binary']);
+		$this->assertSame('', $result['diff']);
+	}
+
+	public function testGetSnapshotDiffTruncatesAnOverlongDiffAtALineBoundary(): void {
+		$this->initDiffTestRepository();
+		$line = str_repeat('x', 99) . "\n";
+		$hash = $this->commitFile('big.txt', str_repeat($line, (int)(VcsService::MAX_DIFF_LENGTH / 100) + 500));
+
+		$service = $this->diffService([1 => $this->diffSnapshot(1, 'big.txt', $hash)]);
+
+		$result = $service->getSnapshotDiff($this->tmpRepoPath, 'big.txt', 1, VcsService::DIFF_AGAINST_PARENT, 'testuser');
+
+		$this->assertTrue($result['success']);
+		$this->assertTrue($result['truncated']);
+		$this->assertLessThanOrEqual(VcsService::MAX_DIFF_LENGTH, strlen($result['diff']));
+		$this->assertStringEndsWith(str_repeat('x', 99), $result['diff']);
+	}
+
+	public function testGetSnapshotDiffRejectsAnotherUsersSnapshot(): void {
+		$this->initDiffTestRepository();
+		$hash = $this->commitFile('notes.txt', "hello\n");
+
+		$service = $this->diffService([1 => $this->diffSnapshot(1, 'notes.txt', $hash, null, 'committed', 'someoneelse')]);
+
+		$result = $service->getSnapshotDiff($this->tmpRepoPath, 'notes.txt', 1, VcsService::DIFF_AGAINST_PARENT, 'testuser');
+
+		$this->assertFalse($result['success']);
+		$this->assertSame('Snapshot not found.', $result['message']);
+	}
+
+	public function testGetSnapshotDiffRejectsASnapshotOfADifferentFile(): void {
+		$this->initDiffTestRepository();
+		$hash = $this->commitFile('notes.txt', "hello\n");
+
+		$service = $this->diffService([1 => $this->diffSnapshot(1, 'notes.txt', $hash)]);
+
+		$result = $service->getSnapshotDiff($this->tmpRepoPath, 'other.txt', 1, VcsService::DIFF_AGAINST_PARENT, 'testuser');
+
+		$this->assertFalse($result['success']);
+		$this->assertSame('Snapshot does not match the requested file.', $result['message']);
+	}
+
+	public function testGetSnapshotDiffRejectsAHashThatIsNotHexadecimal(): void {
+		$this->initDiffTestRepository();
+		$this->commitFile('notes.txt', "hello\n");
+
+		$service = $this->diffService([1 => $this->diffSnapshot(1, 'notes.txt', '--output=/tmp/pwned')]);
+
+		$result = $service->getSnapshotDiff($this->tmpRepoPath, 'notes.txt', 1, VcsService::DIFF_AGAINST_CURRENT, 'testuser');
+
+		$this->assertFalse($result['success']);
+		$this->assertFileDoesNotExist('/tmp/pwned');
+	}
+
+	public function testIsBinaryFileIsTrueForBinaryContentAndFalseForText(): void {
+		$this->initDiffTestRepository();
+		$binaryHash = $this->commitFile('image.bin', "\x00\x01\x02binary");
+		$textHash = $this->commitFile('notes.txt', "hello\n");
+
+		$service = $this->diffService([]);
+
+		$this->assertTrue($service->isBinaryFile($this->tmpRepoPath, [$this->diffSnapshot(1, 'image.bin', $binaryHash)]));
+		$this->assertFalse($service->isBinaryFile($this->tmpRepoPath, [$this->diffSnapshot(2, 'notes.txt', $textHash)]));
+	}
+
+	public function testIsBinaryFileJudgesADeletedFileByItsLastSnapshotWithContent(): void {
+		$this->initDiffTestRepository();
+		$binaryHash = $this->commitFile('image.bin', "\x00\x01\x02binary");
+		unlink($this->tmpRepoPath . '/image.bin');
+		exec($this->gitCommand() . ' add -A');
+		exec($this->gitCommand() . ' commit -q -m "delete"');
+		$headOutput = [];
+		exec($this->gitCommand() . ' rev-parse HEAD', $headOutput);
+
+		$service = $this->diffService([]);
+
+		$this->assertTrue($service->isBinaryFile($this->tmpRepoPath, [
+			$this->diffSnapshot(2, 'image.bin', trim($headOutput[0]), 1, 'deleted'),
+			$this->diffSnapshot(1, 'image.bin', $binaryHash),
+		]));
+	}
+
+	public function testIsBinaryFileIsFalseWithoutARepository(): void {
+		$this->tmpRepoPath = $this->createWorkingTree();
+
+		$service = $this->diffService([]);
+
+		$this->assertFalse($service->isBinaryFile($this->tmpRepoPath, [$this->diffSnapshot(1, 'image.bin', 'abc1234')]));
+	}
 }

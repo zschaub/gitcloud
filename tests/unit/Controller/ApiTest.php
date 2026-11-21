@@ -443,6 +443,7 @@ final class ApiTest extends TestCase {
 		$response = $controller->getSnapshots('file1.txt');
 
 		$this->assertEquals('success', $response->getData()['status']);
+		$this->assertFalse($response->getData()['binary']);
 		$this->assertEquals([
 			[
 				'id' => 1,
@@ -2193,5 +2194,238 @@ final class ApiTest extends TestCase {
 
 		$this->assertEquals(400, $response->getStatus());
 		$this->assertEquals('error', $response->getData()['status']);
+	}
+
+	public function testGetSnapshotDiffReturnsTheServiceDiffForAnExistingFile(): void {
+		$request = $this->createMock(IRequest::class);
+
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('testuser');
+
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn($user);
+
+		$file = $this->createMock(Node::class);
+		$file->method('getPath')->willReturn('/testuser/files/notes/file1.txt');
+
+		$userFolder = $this->createMock(Folder::class);
+		$userFolder->method('get')->with('notes/file1.txt')->willReturn($file);
+		$userFolder->method('getRelativePath')->with('/testuser/files/notes/file1.txt')->willReturn('/notes/file1.txt');
+
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$rootFolder->method('getUserFolder')->with('testuser')->willReturn($userFolder);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+		$vcsService->expects($this->once())
+			->method('getSnapshotDiff')
+			->with('/data/testuser/files', 'notes/file1.txt', 7, VcsService::DIFF_AGAINST_CURRENT, 'testuser')
+			->willReturn(['success' => true, 'message' => '', 'diff' => "@@ -1 +1 @@\n-new\n+old", 'binary' => false, 'truncated' => false]);
+
+		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$response = $controller->getSnapshotDiff('notes/file1.txt', 7, VcsService::DIFF_AGAINST_CURRENT);
+
+		$this->assertEquals(200, $response->getStatus());
+		$this->assertSame([
+			'status' => 'success',
+			'message' => '',
+			'diff' => "@@ -1 +1 @@\n-new\n+old",
+			'binary' => false,
+			'truncated' => false,
+		], $response->getData());
+	}
+
+	public function testGetSnapshotDiffFallsBackToTheLastKnownPathForADeletedFile(): void {
+		$request = $this->createMock(IRequest::class);
+
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('testuser');
+
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn($user);
+
+		$userFolder = $this->createMock(Folder::class);
+		$userFolder->method('get')->with('deleted.txt')->willThrowException(new NotFoundException());
+
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$rootFolder->method('getUserFolder')->with('testuser')->willReturn($userFolder);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+		$vcsService->expects($this->once())
+			->method('getSnapshotDiff')
+			->with('/data/testuser/files', 'deleted.txt', 3, VcsService::DIFF_AGAINST_PARENT, 'testuser')
+			->willReturn(['success' => true, 'message' => 'No changes.', 'diff' => '', 'binary' => false, 'truncated' => false]);
+
+		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$response = $controller->getSnapshotDiff('deleted.txt', 3);
+
+		$this->assertEquals(200, $response->getStatus());
+		$this->assertEquals('success', $response->getData()['status']);
+	}
+
+	public function testGetSnapshotDiffFailsWithoutFilePathOrSnapshotId(): void {
+		$request = $this->createMock(IRequest::class);
+		$userSession = $this->createMock(IUserSession::class);
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->never())->method('getSnapshotDiff');
+
+		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$this->assertEquals(400, $controller->getSnapshotDiff('', 1)->getStatus());
+		$this->assertEquals(400, $controller->getSnapshotDiff('file1.txt', 0)->getStatus());
+	}
+
+	public function testGetSnapshotDiffFailsWhenNoUserIsLoggedIn(): void {
+		$request = $this->createMock(IRequest::class);
+
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn(null);
+
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->never())->method('getSnapshotDiff');
+
+		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$this->assertEquals(401, $controller->getSnapshotDiff('file1.txt', 1)->getStatus());
+	}
+
+	public function testGetSnapshotDiffReturnsBadRequestWhenTheServiceRejectsIt(): void {
+		$request = $this->createMock(IRequest::class);
+
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('testuser');
+
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn($user);
+
+		$userFolder = $this->createMock(Folder::class);
+		$userFolder->method('get')->willThrowException(new NotFoundException());
+
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$rootFolder->method('getUserFolder')->with('testuser')->willReturn($userFolder);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+		$vcsService->method('getSnapshotDiff')->willReturn(['success' => false, 'message' => 'Snapshot not found.']);
+
+		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$response = $controller->getSnapshotDiff('file1.txt', 99);
+
+		$this->assertEquals(400, $response->getStatus());
+		$this->assertSame(['status' => 'error', 'message' => 'Snapshot not found.'], $response->getData());
+	}
+
+	public function testGetSnapshotDiffReturnsBadRequestForAPathCoreRefuses(): void {
+		$request = $this->createMock(IRequest::class);
+
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('testuser');
+
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn($user);
+
+		$userFolder = $this->createMock(Folder::class);
+		$userFolder->method('get')->willThrowException(new NotPermittedException('Invalid path "/../../../etc/passwd"'));
+
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$rootFolder->method('getUserFolder')->with('testuser')->willReturn($userFolder);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+		$vcsService->expects($this->never())->method('getSnapshotDiff');
+
+		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$response = $controller->getSnapshotDiff('../../../etc/passwd', 1);
+
+		$this->assertEquals(400, $response->getStatus());
+		$this->assertEquals('error', $response->getData()['status']);
+	}
+
+	public function testGetSnapshotsFlagsABinaryFileSoTheDrawerCanHideShowChanges(): void {
+		$request = $this->createMock(IRequest::class);
+
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('testuser');
+
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn($user);
+
+		$file = $this->createMock(Node::class);
+		$file->method('getPath')->willReturn('/testuser/files/image.png');
+
+		$userFolder = $this->createMock(Folder::class);
+		$userFolder->method('get')->with('image.png')->willReturn($file);
+		$userFolder->method('getRelativePath')->willReturn('/image.png');
+
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$rootFolder->method('getUserFolder')->with('testuser')->willReturn($userFolder);
+
+		$snapshot = new Snapshot();
+		$snapshot->setId(1);
+		$snapshot->setCommitHash('abc1234');
+		$snapshot->setMessage('Add image');
+		$snapshot->setStatus('committed');
+		$snapshot->setCreatedAt(1000);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+		$vcsService->method('getSnapshotsForFile')->willReturn([$snapshot]);
+		$vcsService->expects($this->once())
+			->method('isBinaryFile')
+			->with('/data/testuser/files', [$snapshot])
+			->willReturn(true);
+
+		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$response = $controller->getSnapshots('image.png');
+
+		$this->assertEquals('success', $response->getData()['status']);
+		$this->assertTrue($response->getData()['binary']);
+	}
+
+	public function testGetSnapshotsStillSucceedsWhenTheRepositoryPathCannotBeResolved(): void {
+		$request = $this->createMock(IRequest::class);
+
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('testuser');
+
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn($user);
+
+		$file = $this->createMock(Node::class);
+		$file->method('getPath')->willReturn('/testuser/files/file1.txt');
+
+		$userFolder = $this->createMock(Folder::class);
+		$userFolder->method('get')->willReturn($file);
+		$userFolder->method('getRelativePath')->willReturn('/file1.txt');
+
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$rootFolder->method('getUserFolder')->willReturn($userFolder);
+
+		$snapshot = new Snapshot();
+		$snapshot->setId(1);
+		$snapshot->setCommitHash('abc1234');
+		$snapshot->setMessage('Initial commit');
+		$snapshot->setStatus('committed');
+		$snapshot->setCreatedAt(1000);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn(false);
+		$vcsService->method('getSnapshotsForFile')->willReturn([$snapshot]);
+		$vcsService->expects($this->never())->method('isBinaryFile');
+
+		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$response = $controller->getSnapshots('file1.txt');
+
+		$this->assertEquals(200, $response->getStatus());
+		$this->assertFalse($response->getData()['binary']);
 	}
 }

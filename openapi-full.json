@@ -482,7 +482,7 @@
         "/ocs/v2.php/apps/gitcloud/history/backup": {
             "get": {
                 "operationId": "api-download-history-backup",
-                "summary": "Streams a gzipped tarball of the current user's GitCloud Git history (the .git directory only) for download, so it can be backed up somewhere outside this Nextcloud instance. Working-tree files are not included - they're already covered by whatever backs up the user's Nextcloud storage itself.",
+                "summary": "Streams a gzipped tarball of the current user's GitCloud Git history (the Git directory only, see VcsService::resolveGitDirectory()) for download, so it can be backed up somewhere outside this Nextcloud instance. Working-tree files are not included - they're already covered by whatever backs up the user's Nextcloud storage itself.",
                 "tags": [
                     "api"
                 ],
@@ -1109,11 +1109,15 @@
                                                     "type": "object",
                                                     "required": [
                                                         "status",
+                                                        "binary",
                                                         "snapshots"
                                                     ],
                                                     "properties": {
                                                         "status": {
                                                             "type": "string"
+                                                        },
+                                                        "binary": {
+                                                            "type": "boolean"
                                                         },
                                                         "snapshots": {
                                                             "type": "array",
@@ -1164,6 +1168,231 @@
                     },
                     "400": {
                         "description": "Missing file path, or the file could not be resolved.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": [
+                                        "ocs"
+                                    ],
+                                    "properties": {
+                                        "ocs": {
+                                            "type": "object",
+                                            "required": [
+                                                "meta",
+                                                "data"
+                                            ],
+                                            "properties": {
+                                                "meta": {
+                                                    "$ref": "#/components/schemas/OCSMeta"
+                                                },
+                                                "data": {
+                                                    "type": "object",
+                                                    "required": [
+                                                        "status",
+                                                        "message"
+                                                    ],
+                                                    "properties": {
+                                                        "status": {
+                                                            "type": "string"
+                                                        },
+                                                        "message": {
+                                                            "type": "string"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "No user is logged in.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "anyOf": [
+                                        {
+                                            "type": "object",
+                                            "required": [
+                                                "ocs"
+                                            ],
+                                            "properties": {
+                                                "ocs": {
+                                                    "type": "object",
+                                                    "required": [
+                                                        "meta",
+                                                        "data"
+                                                    ],
+                                                    "properties": {
+                                                        "meta": {
+                                                            "$ref": "#/components/schemas/OCSMeta"
+                                                        },
+                                                        "data": {
+                                                            "type": "object",
+                                                            "required": [
+                                                                "status",
+                                                                "message"
+                                                            ],
+                                                            "properties": {
+                                                                "status": {
+                                                                    "type": "string"
+                                                                },
+                                                                "message": {
+                                                                    "type": "string"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "type": "object",
+                                            "required": [
+                                                "ocs"
+                                            ],
+                                            "properties": {
+                                                "ocs": {
+                                                    "type": "object",
+                                                    "required": [
+                                                        "meta",
+                                                        "data"
+                                                    ],
+                                                    "properties": {
+                                                        "meta": {
+                                                            "$ref": "#/components/schemas/OCSMeta"
+                                                        },
+                                                        "data": {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/ocs/v2.php/apps/gitcloud/diff": {
+            "get": {
+                "operationId": "api-get-snapshot-diff",
+                "summary": "Returns a unified diff for one of a file's snapshots - either what that snapshot changed relative to the file's previous snapshot, or what rolling back to it would change on disk. Read-only.",
+                "tags": [
+                    "api"
+                ],
+                "security": [
+                    {
+                        "bearer_auth": []
+                    },
+                    {
+                        "basic_auth": []
+                    }
+                ],
+                "parameters": [
+                    {
+                        "name": "filePath",
+                        "in": "query",
+                        "description": "File path, relative to the user's storage, the snapshot belongs to.",
+                        "schema": {
+                            "type": "string",
+                            "default": ""
+                        }
+                    },
+                    {
+                        "name": "snapshotId",
+                        "in": "query",
+                        "description": "ID of the snapshot to compare.",
+                        "schema": {
+                            "type": "integer",
+                            "format": "int64",
+                            "default": 0
+                        }
+                    },
+                    {
+                        "name": "against",
+                        "in": "query",
+                        "description": "\"parent\" for what the snapshot changed, \"current\" for what a rollback to it would change.",
+                        "schema": {
+                            "type": "string",
+                            "enum": [
+                                "parent",
+                                "current"
+                            ]
+                        }
+                    },
+                    {
+                        "name": "OCS-APIRequest",
+                        "in": "header",
+                        "description": "Required to be true for the API request to pass",
+                        "required": true,
+                        "schema": {
+                            "type": "boolean",
+                            "default": true
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Diff computed (possibly empty, binary or truncated).",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": [
+                                        "ocs"
+                                    ],
+                                    "properties": {
+                                        "ocs": {
+                                            "type": "object",
+                                            "required": [
+                                                "meta",
+                                                "data"
+                                            ],
+                                            "properties": {
+                                                "meta": {
+                                                    "$ref": "#/components/schemas/OCSMeta"
+                                                },
+                                                "data": {
+                                                    "type": "object",
+                                                    "required": [
+                                                        "status",
+                                                        "message",
+                                                        "diff",
+                                                        "binary",
+                                                        "truncated"
+                                                    ],
+                                                    "properties": {
+                                                        "status": {
+                                                            "type": "string"
+                                                        },
+                                                        "message": {
+                                                            "type": "string"
+                                                        },
+                                                        "diff": {
+                                                            "type": "string"
+                                                        },
+                                                        "binary": {
+                                                            "type": "boolean"
+                                                        },
+                                                        "truncated": {
+                                                            "type": "boolean"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Missing or invalid data, or the diff could not be computed.",
                         "content": {
                             "application/json": {
                                 "schema": {

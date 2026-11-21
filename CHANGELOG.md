@@ -5,6 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-11-20
+
+### Added
+
+- **Snapshot diffs in the History drawer** — the first Phase 4 feature. It covers all of `#GC-Phase4-1` (Compare snapshots) and the rollback half of `#GC-Phase4-7` (Diff/preview). Until now, rolling back meant picking a snapshot by its message and timestamp without seeing what would change, and rollback overwrites the file on disk.
+  - Each snapshot in the History drawer (`RollbackPanel.vue`) has a **Show changes** / **Hide changes** toggle (with `aria-expanded`). It shows a unified diff of what that snapshot changed compared with the file's previous snapshot. Each diff is fetched only when its toggle is first opened.
+  - The rollback confirm dialog now shows **Changes the rollback will make**: the diff from the file as it is on disk now to the target snapshot's content. Uncommitted edits that the rollback would discard therefore show up before you confirm. The dialog went from `size="small"` to `"normal"` to fit the diff.
+  - A new `SnapshotDiff.vue` renders the diff as plain text, with added and removed lines coloured using the theme's `--color-success-text`/`--color-error-text` pairings (the 0.2.11 contrast lesson). git's file headers are skipped, since the drawer already names the file. The scrollable diff is keyboard-focusable. Binary files, empty diffs and truncated diffs each get a short explanatory note instead of a blank box. No new dependency.
+  - Backend: a new `GET /apps/gitcloud/diff` (`ApiController::getSnapshotDiff`, params `filePath`, `snapshotId`, `against=parent|current`) backed by `VcsService::getSnapshotDiff()`. It is read-only, so it takes no repository lock. It reuses `/snapshots`' path handling: a `..` path gets a 400, and a deleted file falls back to its last known path so it keeps its diffs along with its History. Ownership and the path match are checked against the snapshot row the same way `rollbackToSnapshot()` does.
+    - `parent` diffs the two snapshots' contents as `<commit>:<path>` blobs rather than with one pathspec. That way a snapshot recorded after a rename diffs against the content it was renamed *from*, instead of showing the whole file as new, and `<commit>:<path>` is always literal, so git never globs it. A side with no content (a first snapshot, or one that recorded a deletion) diffs against git's empty tree, scoped to the one path with a `:(literal)` pathspec. Git's empty *blob* turned out not to be usable here: `git diff` rejects it as a bad object unless it has been written to the store, which a read-only endpoint shouldn't do. This was caught by the new tests, not assumed.
+    - `current` is `git diff -R <commit> -- :(literal)<path>`, i.e. exactly the change `rollbackToSnapshot()`'s `git checkout` would make.
+    - Every commit hash read back from the database is checked to be hex before it is handed to git, so it can never be parsed as an option. Diffs longer than `VcsService::MAX_DIFF_LENGTH` (200,000 bytes) are cut at a line boundary and flagged `truncated`, and binary files are flagged `binary` with no content returned.
+  - **Binary files get no "Show changes" button at all**, and no preview in the rollback confirm dialog, rather than a button that only opens a "can't show this" note. `GET /snapshots` gained a file-level `binary` flag from a new `VcsService::isBinaryFile()`. It asks git itself (`git diff --numstat` against the empty tree, which reports `-` instead of line counts exactly when git would print "Binary files differ"), at the file's newest snapshot that still has content, so a deleted image is still recognised as binary. It costs one extra git call per History open, not one per snapshot. If the repository path can't be resolved, the flag is simply `false`, so `/snapshots` can't start failing because of it. `SnapshotDiff.vue`'s own binary note stays as a fallback.
+  - `parentSnapshotId`, which was kept unrendered since 0.2.9 for exactly this feature, now has a consumer: `GET /diff` walks it server-side.
+
+**Not in this release:** the commit-dialog preview (working tree vs. last commit), the other half of `#GC-Phase4-7`, was deliberately left for a follow-up, and comparing two arbitrary snapshots against each other isn't built either.
+
+Covered by 22 new tests. Fourteen are `VcsServiceTest` cases that run real git against a temporary repository:
+- a snapshot's diff against its parent;
+- a first snapshot reading as all-added;
+- a deletion snapshot reading as all-removed;
+- a renamed file diffing against its pre-rename content;
+- the rollback preview including an uncommitted edit, and leaving the file on disk untouched;
+- a file literally named `report-*.txt` diffing only itself, never its sibling;
+- a binary file being flagged with no bytes returned;
+- truncation at a line boundary;
+- another user's snapshot, a snapshot of a different file, and a non-hex hash all being rejected;
+- `isBinaryFile()` telling binary from text, judging a deleted file by its last snapshot with content, and returning false when there's no repository.
+
+Eight are `ApiTest` cases. Six cover the endpoint: success, the deleted-file fallback, missing parameters, no user logged in, a service rejection surfacing as a 400, and a `..` path getting a 400. Two cover `/snapshots`' new `binary` flag: it is set for a binary file, and the endpoint still succeeds when the repository path can't be resolved.
+
+The full PHPUnit suite, **206 tests, 519 assertions** (up from 184/446), passes on **all three** servers as `www-data`: `master-stable33-1`, `master-stable34-1` and `master-stable35-1`, each md5-checked against the host first. `composer lint`, `composer cs:check`, `npm run lint`, `npm run typecheck`, `npm run stylelint` and a clean `vite build` all pass; only the pre-existing `v-html` warnings and tsconfig base-config warning remain. `composer openapi` was re-run for the new route and `/snapshots`' new `binary` field; it also brought `/history/backup`'s summary up to date with a docblock fixed back in 0.2.9.
+
+### Manual verification
+
+- Not driven by the assistant (per AGENTS.md). **For the user to confirm:**
+  - **Show changes** expands a correctly coloured diff in both light and dark theme.
+  - A binary file (e.g. an image) has no **Show changes** button, and its rollback dialog shows no diff section.
+  - A file's first snapshot shows all lines added.
+  - The rollback confirm dialog shows the diff, including any uncommitted edits, and still rolls back correctly.
+  - Escape and the focus trap still behave with the diff open.
+  - Long lines scroll horizontally inside the 420px drawer rather than widening it.
+
 ## [0.3.0] - 2026-11-19
 
 ### Added

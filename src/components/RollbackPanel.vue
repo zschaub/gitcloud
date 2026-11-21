@@ -9,6 +9,7 @@ import { generateOcsUrl } from '@nextcloud/router'
 import { extractErrorMessage } from '../utils/ocs'
 import { fileName } from '../utils/path'
 import { useConfirmButtons } from '../composables/useConfirmButtons'
+import SnapshotDiff from './SnapshotDiff.vue'
 
 const props = defineProps<{
     open: boolean;
@@ -26,13 +27,15 @@ interface Snapshot {
     message: string;
     status: string;
     createdAt: number;
-    // Returned by GET /snapshots and typed here, but deliberately not rendered: it is
-    // the chain a Phase 4 "Compare snapshots" view would walk. Re-confirmed as kept
-    // (not dead) by the 2026-09-15 maintenance sweep, as it was by 0.2.9's.
+    // Not rendered directly: GET /diff walks it server-side to show what each
+    // snapshot changed relative to the one before it.
     parentSnapshotId: number | null;
 }
 
 const snapshots = ref<Snapshot[]>([])
+// A binary file has no text diff, so it gets no "Show changes" button and no preview in
+// the rollback confirm dialog.
+const isBinaryFile = ref(false)
 const loadError = ref('')
 const isLoading = ref(false)
 
@@ -41,6 +44,19 @@ const rollbackResultMessage = ref('')
 
 const confirmSnapshot = ref<Snapshot | null>(null)
 const isRollingBack = ref(false)
+
+// Snapshots whose "Show changes" diff is expanded. Each diff is fetched only when opened.
+const expandedSnapshotIds = ref<Set<number>>(new Set())
+
+function toggleChanges(snapshotId: number) {
+	const next = new Set(expandedSnapshotIds.value)
+	if (next.has(snapshotId)) {
+		next.delete(snapshotId)
+	} else {
+		next.add(snapshotId)
+	}
+	expandedSnapshotIds.value = next
+}
 
 async function loadSnapshots() {
 	if (!props.filePath) return
@@ -51,6 +67,7 @@ async function loadSnapshots() {
 			params: { filePath: props.filePath },
 		})
 		snapshots.value = response.data.ocs.data.snapshots
+		isBinaryFile.value = response.data.ocs.data.binary === true
 	} catch (error) {
 		loadError.value = extractErrorMessage(error, 'Failed to load snapshots for the selected file.')
 	} finally {
@@ -63,10 +80,12 @@ watch(
 	([isOpen], previous) => {
 		if (isOpen) {
 			snapshots.value = []
+			isBinaryFile.value = false
 			loadError.value = ''
 			rollbackStatus.value = null
 			rollbackResultMessage.value = ''
 			confirmSnapshot.value = null
+			expandedSnapshotIds.value = new Set()
 			loadSnapshots()
 
 			if (!previous?.[0]) {
@@ -298,10 +317,22 @@ const confirmButtons = useConfirmButtons({
 								{{ formatRelative(snapshot.createdAt) }} · {{ formatAbsolute(snapshot.createdAt) }} ·
 								<span class="rollback-panel__hash">{{ snapshot.commitHash.slice(0, 7) }}</span>
 							</div>
-							<span v-if="index === 0" class="rollback-panel__current-label">Current version</span>
-							<NcButton v-else variant="secondary" @click="requestRollback(snapshot)">
-								Rollback to this snapshot
-							</NcButton>
+							<div class="rollback-panel__actions">
+								<span v-if="index === 0" class="rollback-panel__current-label">Current version</span>
+								<NcButton v-else variant="secondary" @click="requestRollback(snapshot)">
+									Rollback to this snapshot
+								</NcButton>
+								<NcButton v-if="!isBinaryFile"
+									variant="tertiary"
+									:aria-expanded="expandedSnapshotIds.has(snapshot.id) ? 'true' : 'false'"
+									@click="toggleChanges(snapshot.id)">
+									{{ expandedSnapshotIds.has(snapshot.id) ? "Hide changes" : "Show changes" }}
+								</NcButton>
+							</div>
+							<SnapshotDiff v-if="filePath && !isBinaryFile && expandedSnapshotIds.has(snapshot.id)"
+								:file-path="filePath"
+								:snapshot-id="snapshot.id"
+								against="parent" />
 						</div>
 					</div>
 				</div>
@@ -311,7 +342,7 @@ const confirmButtons = useConfirmButtons({
 		<NcDialog
 			:open="confirmSnapshot !== null"
 			name="Rollback this file?"
-			size="small"
+			size="normal"
 			:buttons="confirmButtons"
 			@update:open="(value) => !value && cancelRollbackConfirm()">
 			<p class="rollback-confirm__message">
@@ -321,6 +352,13 @@ const confirmButtons = useConfirmButtons({
 					confirmSnapshot ? formatRelative(confirmSnapshot.createdAt) : ""
 				}}). This can't be undone automatically.
 			</p>
+			<p v-if="!isBinaryFile" class="rollback-confirm__message">
+				Changes the rollback will make:
+			</p>
+			<SnapshotDiff v-if="filePath && confirmSnapshot && !isBinaryFile"
+				:file-path="filePath"
+				:snapshot-id="confirmSnapshot.id"
+				against="current" />
 		</NcDialog>
 	</div>
 </template>
@@ -487,6 +525,13 @@ const confirmButtons = useConfirmButtons({
 
 .rollback-panel__hash {
     font-family: ui-monospace, monospace;
+}
+
+.rollback-panel__actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
 }
 
 .rollback-panel__current-label {

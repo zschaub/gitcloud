@@ -94,6 +94,19 @@ class VcsService {
 	 */
 	public const MAX_COMMIT_MESSAGE_LENGTH = 4000;
 
+	/** getSnapshotDiff(): what a snapshot changed relative to the file's previous snapshot. */
+	public const DIFF_AGAINST_PARENT = 'parent';
+	/** getSnapshotDiff(): what rolling the file back to a snapshot would change on disk. */
+	public const DIFF_AGAINST_CURRENT = 'current';
+
+	/**
+	 * Longest diff, in bytes, returned to the dashboard. Anything longer is cut at a line
+	 * boundary and flagged as truncated: the History drawer is a preview, not a full
+	 * diff viewer, and an unbounded diff of a large file would otherwise be shipped to
+	 * the browser and rendered line by line.
+	 */
+	public const MAX_DIFF_LENGTH = 200000;
+
 	/**
 	 * $appManager and $appConfig are nullable/optional (rather than required) so every
 	 * existing direct `new VcsService(...)` call site - in tests, which don't care about
@@ -1017,6 +1030,202 @@ class VcsService {
 				'message' => sprintf('Successfully rolled back %s to the selected snapshot.', $relativeFilePath),
 			];
 		});
+	}
+
+	/**
+	 * Builds a unified diff for one of a file's snapshots, read-only.
+	 *
+	 * With DIFF_AGAINST_PARENT it shows what that snapshot changed: the file's content at
+	 * its parent snapshot against its content at this one. Both sides are addressed as
+	 * `<commit>:<path>` blobs rather than one pathspec, so a snapshot recorded after a
+	 * rename still diffs against the content it was renamed *from* rather than showing
+	 * the whole file as new, and `<commit>:<path>` is always a literal path - git never
+	 * globs it. A side with no content (no parent, or a snapshot that recorded the file's
+	 * deletion) diffs against git's empty tree, so a first commit reads as "everything added".
+	 *
+	 * With DIFF_AGAINST_CURRENT it shows what rolling back to the snapshot would do: the
+	 * file as it is on disk now against its content at the snapshot, i.e. exactly the
+	 * change rollbackToSnapshot() would make, with the same ownership and path checks.
+	 *
+	 * @param string $relativeFilePath Path of the file, relative to $repositoryPath.
+	 * @param string $against One of the DIFF_AGAINST_* constants.
+	 * @return array{success: bool, message: string, diff?: string, binary?: bool, truncated?: bool}
+	 */
+	public function getSnapshotDiff(string $repositoryPath, string $relativeFilePath, int $snapshotId, string $against, string $userId): array {
+		if (!in_array($against, [self::DIFF_AGAINST_PARENT, self::DIFF_AGAINST_CURRENT], true)) {
+			return ['success' => false, 'message' => 'Unknown comparison.'];
+		}
+
+		if (trim($relativeFilePath) === '' || $this->escapesRepository($relativeFilePath)) {
+			return ['success' => false, 'message' => 'No valid file selected.'];
+		}
+
+		if (!$this->hasRepository($repositoryPath)) {
+			return ['success' => false, 'message' => 'Repository has not been initialized yet.'];
+		}
+
+		try {
+			$snapshot = $this->snapshotMapper->find($snapshotId, $userId);
+		} catch (DoesNotExistException) {
+			return ['success' => false, 'message' => 'Snapshot not found.'];
+		}
+
+		if ($snapshot->getUserId() !== $userId || $snapshot->getFilePath() !== $relativeFilePath) {
+			return ['success' => false, 'message' => 'Snapshot does not match the requested file.'];
+		}
+
+		$commitHash = trim($snapshot->getCommitHash());
+		if (!$this->isCommitHash($commitHash)) {
+			return ['success' => false, 'message' => 'Snapshot has no associated commit to compare.'];
+		}
+
+		$diffArgs = ['diff', '--no-color', '--no-ext-diff', '--no-textconv'];
+
+		if ($against === self::DIFF_AGAINST_CURRENT) {
+			if ($snapshot->getStatus() === 'deleted') {
+				return ['success' => false, 'message' => 'This snapshot recorded the file being deleted, so it has no content to compare against.'];
+			}
+
+			// `-R` flips git's commit->working-tree direction into working-tree->commit,
+			// i.e. "what the rollback would change", which is how the confirm dialog
+			// presents it.
+			$result = $this->runGit($repositoryPath, array_merge($diffArgs, ['-R', $commitHash, '--', $this->literalPathspec($relativeFilePath)]));
+		} else {
+			$toBlob = $snapshot->getStatus() === 'deleted' ? null : $this->resolveBlob($repositoryPath, $commitHash, $relativeFilePath);
+			$parent = $this->findDiffableParent($snapshot, $userId);
+			$fromBlob = $parent !== null ? $this->resolveBlob($repositoryPath, trim($parent->getCommitHash()), $parent->getFilePath()) : null;
+
+			if ($fromBlob !== null && $toBlob !== null) {
+				$result = $fromBlob === $toBlob
+					? ['success' => true, 'output' => '']
+					: $this->runGit($repositoryPath, array_merge($diffArgs, [$fromBlob, $toBlob]));
+			} elseif ($fromBlob === null && $toBlob === null) {
+				$result = ['success' => true, 'output' => ''];
+			} else {
+				// One side has no content. Git has no virtual empty *blob* to diff a blob
+				// against, but it does have a virtual empty *tree*, so this falls back to a
+				// tree diff scoped to the one path that exists: everything added for a
+				// first snapshot, everything removed for one that recorded a deletion.
+				$emptyTree = $this->emptyTreeId($repositoryPath);
+				if ($emptyTree === null) {
+					return ['success' => false, 'message' => 'Failed to read the snapshot content from history.'];
+				}
+				$treeArgs = $toBlob !== null
+					? [$emptyTree, $commitHash, '--', $this->literalPathspec($relativeFilePath)]
+					: [trim($parent->getCommitHash()), $emptyTree, '--', $this->literalPathspec(ltrim($parent->getFilePath(), '/'))];
+				$result = $this->runGit($repositoryPath, array_merge($diffArgs, $treeArgs));
+			}
+		}
+
+		if (!$result['success']) {
+			$this->logger->warning(sprintf('git diff failed for snapshot #%d: %s', $snapshotId, $result['output']));
+			return ['success' => false, 'message' => sprintf('Failed to compare snapshot: %s', $this->summariseGitOutput($result['output']))];
+		}
+
+		$diff = $result['output'];
+		$binary = preg_match('/^Binary files .* differ$/m', $diff) === 1;
+		$truncated = false;
+		if (strlen($diff) > self::MAX_DIFF_LENGTH) {
+			$cut = substr($diff, 0, self::MAX_DIFF_LENGTH);
+			$lastNewline = strrpos($cut, "\n");
+			$diff = $lastNewline !== false ? substr($cut, 0, $lastNewline) : $cut;
+			$truncated = true;
+		}
+
+		return [
+			'success' => true,
+			'message' => $diff === '' ? 'No changes.' : '',
+			'diff' => $binary ? '' : $diff,
+			'binary' => $binary,
+			'truncated' => $truncated,
+		];
+	}
+
+	/**
+	 * Whether a file's content is binary, judged by git itself at the file's most
+	 * recent snapshot that still has content (a deletion snapshot has none, so it is
+	 * skipped). `git diff --numstat` reports `-` instead of line counts exactly when git
+	 * would print "Binary files differ", so this agrees with what getSnapshotDiff()
+	 * would return - the History drawer uses it to not offer a diff in the first place.
+	 * @param Snapshot[] $snapshots The file's snapshots, newest first.
+	 */
+	public function isBinaryFile(string $repositoryPath, array $snapshots): bool {
+		if (!$this->hasRepository($repositoryPath)) {
+			return false;
+		}
+
+		foreach ($snapshots as $snapshot) {
+			$commitHash = trim($snapshot->getCommitHash());
+			$path = ltrim($snapshot->getFilePath(), '/');
+			if ($snapshot->getStatus() === 'deleted' || !$this->isCommitHash($commitHash) || $path === '' || $this->escapesRepository($path)) {
+				continue;
+			}
+
+			$emptyTree = $this->emptyTreeId($repositoryPath);
+			if ($emptyTree === null) {
+				return false;
+			}
+
+			$result = $this->runGit($repositoryPath, ['diff', '--numstat', '--no-ext-diff', '--no-textconv', $emptyTree, $commitHash, '--', $this->literalPathspec($path)]);
+
+			return $result['success'] && str_starts_with($result['output'], "-\t-\t");
+		}
+
+		return false;
+	}
+
+	/**
+	 * The snapshot's parent, or null when there is none to diff against: no parent, a
+	 * parent that recorded a deletion, or one with no usable commit hash.
+	 */
+	private function findDiffableParent(Snapshot $snapshot, string $userId): ?Snapshot {
+		$parentId = $snapshot->getParentSnapshotId();
+		if ($parentId === null) {
+			return null;
+		}
+
+		try {
+			$parent = $this->snapshotMapper->find($parentId, $userId);
+		} catch (DoesNotExistException) {
+			return null;
+		}
+
+		if ($parent->getStatus() === 'deleted' || !$this->isCommitHash(trim($parent->getCommitHash()))) {
+			return null;
+		}
+
+		return $parent;
+	}
+
+	/**
+	 * The blob id of $relativeFilePath at $commitHash, or null if that commit doesn't
+	 * contain the path. `<commit>:<path>` takes the path literally, with no pathspec
+	 * globbing, so this needs no `:(literal)` prefix.
+	 */
+	private function resolveBlob(string $repositoryPath, string $commitHash, string $relativeFilePath): ?string {
+		$result = $this->runGit($repositoryPath, ['rev-parse', '--verify', '--quiet', $commitHash . ':' . ltrim($relativeFilePath, '/')]);
+		$blob = trim($result['output']);
+
+		return $result['success'] && $this->isCommitHash($blob) ? $blob : null;
+	}
+
+	/**
+	 * The empty tree's id in this repository's hash format. Git treats the empty tree as
+	 * always present, so this writes nothing to the object store.
+	 */
+	private function emptyTreeId(string $repositoryPath): ?string {
+		$result = $this->runGit($repositoryPath, ['hash-object', '-t', 'tree', '/dev/null']);
+		$tree = trim($result['output']);
+
+		return $result['success'] && $this->isCommitHash($tree) ? $tree : null;
+	}
+
+	/**
+	 * Whether $value is a full or abbreviated hex object id. Checked before any hash read
+	 * back from the database is handed to git, so it can never be parsed as an option.
+	 */
+	private function isCommitHash(string $value): bool {
+		return preg_match('/^[0-9a-f]{7,64}$/', $value) === 1;
 	}
 
 	/**

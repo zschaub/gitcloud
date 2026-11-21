@@ -560,7 +560,7 @@ class ApiController extends OCSController {
 	 * Returns the snapshot history for a single file, newest first.
 	 *
 	 * @param string $filePath File path, relative to the user's storage, to fetch snapshots for.
-	 * @return DataResponse<Http::STATUS_OK, array{status: string, snapshots: list<array{id: int, commitHash: string, message: string, status: string, createdAt: int, parentSnapshotId: int|null}>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, binary: bool, snapshots: list<array{id: int, commitHash: string, message: string, status: string, createdAt: int, parentSnapshotId: int|null}>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
 	 *
 	 * 200: Snapshots retrieved.
 	 * 400: Missing file path, or the file could not be resolved.
@@ -620,9 +620,17 @@ class ApiController extends OCSController {
 			);
 		}
 
+		// Lets the History drawer leave out "Show changes" for a binary file, which has no
+		// text diff to show. Resolved quietly rather than via getRepositoryPathOrErrorResponse():
+		// listing snapshots never needed the repository path before, and must not start
+		// failing just because it can't be resolved.
+		$repositoryPath = $this->vcsService->resolveRepositoryPath($userFolder);
+		$binary = $repositoryPath !== false && $this->vcsService->isBinaryFile($repositoryPath, $snapshots);
+
 		return new DataResponse(
 			[
 				'status' => 'success',
+				'binary' => $binary,
 				'snapshots' => array_map(static fn (Snapshot $snapshot): array => [
 					'id' => $snapshot->getId(),
 					'commitHash' => $snapshot->getCommitHash(),
@@ -631,6 +639,91 @@ class ApiController extends OCSController {
 					'createdAt' => $snapshot->getCreatedAt(),
 					'parentSnapshotId' => $snapshot->getParentSnapshotId(),
 				], $snapshots),
+			],
+			Http::STATUS_OK,
+		);
+	}
+
+	/**
+	 * Returns a unified diff for one of a file's snapshots - either what that snapshot
+	 * changed relative to the file's previous snapshot, or what rolling back to it would
+	 * change on disk. Read-only.
+	 *
+	 * @param string $filePath File path, relative to the user's storage, the snapshot belongs to.
+	 * @param int $snapshotId ID of the snapshot to compare.
+	 * @param 'parent'|'current' $against "parent" for what the snapshot changed, "current" for what a rollback to it would change.
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, message: string, diff: string, binary: bool, truncated: bool}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 *
+	 * 200: Diff computed (possibly empty, binary or truncated).
+	 * 400: Missing or invalid data, or the diff could not be computed.
+	 * 401: No user is logged in.
+	 */
+	#[NoAdminRequired]
+	#[ApiRoute(verb: 'GET', url: '/diff')]
+	public function getSnapshotDiff(string $filePath = '', int $snapshotId = 0, string $against = VcsService::DIFF_AGAINST_PARENT): DataResponse {
+		if ($filePath === '' || $snapshotId <= 0) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => 'Missing file path or snapshot ID.',
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		$userFolder = $this->getUserFolderOrErrorResponse();
+		if ($userFolder instanceof DataResponse) {
+			return $userFolder;
+		}
+
+		$repositoryPath = $this->getRepositoryPathOrErrorResponse($userFolder);
+		if ($repositoryPath instanceof DataResponse) {
+			return $repositoryPath;
+		}
+
+		try {
+			$node = $userFolder->get($filePath);
+			$relativePath = ltrim($userFolder->getRelativePath($node->getPath()), '/');
+		} catch (NotPermittedException) {
+			// As in getSnapshots(): a path core refuses outright has no history to compare.
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => sprintf('File not found: %s', $filePath),
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		} catch (NotFoundException) {
+			// A deleted file keeps its History, so it keeps its diffs too: VcsService
+			// authorizes the request through the snapshot's own owner and path.
+			$relativePath = ltrim($filePath, '/');
+		}
+
+		$result = $this->vcsService->getSnapshotDiff(
+			$repositoryPath,
+			$relativePath,
+			$snapshotId,
+			$against,
+			$this->userSession->getUser()->getUID(),
+		);
+
+		if (!$result['success']) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => $result['message'],
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		return new DataResponse(
+			[
+				'status' => 'success',
+				'message' => $result['message'],
+				'diff' => $result['diff'] ?? '',
+				'binary' => $result['binary'] ?? false,
+				'truncated' => $result['truncated'] ?? false,
 			],
 			Http::STATUS_OK,
 		);
