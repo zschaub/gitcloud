@@ -2624,4 +2624,235 @@ final class ApiTest extends TestCase {
 		$this->assertEquals(400, $response->getStatus());
 		$this->assertSame(['status' => 'error', 'message' => 'The file could not be read.'], $response->getData());
 	}
+
+	// ---- Folder rollback routes ----
+
+	/**
+	 * A logged-in "testuser" whose user folder resolves $directory to $node (or throws
+	 * $exception), on a local home storage whose updater is $updater.
+	 * @return array{0: ApiController, 1: VcsService&\PHPUnit\Framework\MockObject\MockObject}
+	 */
+	private function folderRollbackController(?Node $node, ?\Throwable $exception, ?IUpdater $updater = null, ?IStorage $storage = null): array {
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('testuser');
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn($user);
+
+		if ($storage === null) {
+			$storage = $this->createMock(IStorage::class);
+			$storage->method('isLocal')->willReturn(true);
+			$storage->method('getId')->willReturn('home::testuser');
+		}
+		$storage->method('getUpdater')->willReturn($updater ?? $this->createMock(IUpdater::class));
+
+		$userFolder = $this->createMock(Folder::class);
+		$userFolder->method('getStorage')->willReturn($storage);
+		$userFolder->method('getInternalPath')->willReturn('files');
+		$userFolder->method('getRelativePath')->willReturnCallback(
+			static fn (string $path): ?string => str_starts_with($path, '/testuser/files') ? substr($path, strlen('/testuser/files')) : null,
+		);
+		if ($exception !== null) {
+			$userFolder->method('get')->willThrowException($exception);
+		} else {
+			$userFolder->method('get')->willReturn($node);
+		}
+
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$rootFolder->method('getUserFolder')->with('testuser')->willReturn($userFolder);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+
+		$controller = new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		return [$controller, $vcsService];
+	}
+
+	private function docsFolderNode(IStorage $storage): Folder {
+		$folder = $this->createMock(Folder::class);
+		$folder->method('getStorage')->willReturn($storage);
+		$folder->method('getPath')->willReturn('/testuser/files/docs');
+
+		return $folder;
+	}
+
+	public function testRollbackDirectorySucceedsAndRefreshesCacheForEachRestoredFile(): void {
+		$storage = $this->createMock(IStorage::class);
+		$storage->method('isLocal')->willReturn(true);
+		$storage->method('getId')->willReturn('home::testuser');
+		$updater = $this->createMock(IUpdater::class);
+		$refreshed = [];
+		$updater->expects($this->exactly(2))->method('update')->willReturnCallback(
+			static function (string $path) use (&$refreshed): void {
+				$refreshed[] = $path;
+			},
+		);
+
+		[$controller, $vcsService] = $this->folderRollbackController($this->docsFolderNode($storage), null, $updater, $storage);
+		$vcsService->expects($this->once())->method('rollbackDirectory')
+			->with('/data/testuser/files', 'docs', 5, 'testuser')
+			->willReturn([
+				'success' => true,
+				'message' => 'Rolled back 2 file(s) in docs/ to the selected point in time.',
+				'restoredPaths' => ['docs/a.txt', 'docs/sub/b.txt'],
+				'skippedRenamed' => [],
+			]);
+
+		$response = $controller->rollbackDirectory('docs', 5);
+
+		$this->assertSame(200, $response->getStatus());
+		$this->assertSame('success', $response->getData()['status']);
+		$this->assertSame(['docs/a.txt', 'docs/sub/b.txt'], $response->getData()['restoredPaths']);
+		$this->assertSame(['files/docs/a.txt', 'files/docs/sub/b.txt'], $refreshed);
+	}
+
+	public function testRollbackDirectoryAtRootPassesSlashWithoutResolvingANode(): void {
+		[$controller, $vcsService] = $this->folderRollbackController(null, new \LogicException('root must not be resolved'));
+		$vcsService->expects($this->once())->method('rollbackDirectory')
+			->with('/data/testuser/files', '/', 5, 'testuser')
+			->willReturn(['success' => true, 'message' => 'ok', 'restoredPaths' => [], 'skippedRenamed' => []]);
+
+		$response = $controller->rollbackDirectory('/', 5);
+
+		$this->assertSame(200, $response->getStatus());
+	}
+
+	public function testRollbackDirectoryFallsBackToPathWhenFolderNoLongerExists(): void {
+		[$controller, $vcsService] = $this->folderRollbackController(null, new NotFoundException());
+		$vcsService->expects($this->once())->method('rollbackDirectory')
+			->with('/data/testuser/files', 'docs', 5, 'testuser')
+			->willReturn(['success' => true, 'message' => 'ok', 'restoredPaths' => ['docs/a.txt'], 'skippedRenamed' => []]);
+
+		$response = $controller->rollbackDirectory('/docs/', 5);
+
+		$this->assertSame(200, $response->getStatus());
+	}
+
+	public function testRollbackDirectoryRejectsMissingParameters(): void {
+		[$controller, $vcsService] = $this->folderRollbackController(null, null);
+		$vcsService->expects($this->never())->method('rollbackDirectory');
+
+		$this->assertSame(400, $controller->rollbackDirectory('', 5)->getStatus());
+		$this->assertSame(400, $controller->rollbackDirectory('docs', 0)->getStatus());
+		$this->assertSame(400, $controller->getDirectoryRollbackDiff('docs', 0)->getStatus());
+		$this->assertSame(400, $controller->getDirectorySnapshots('')->getStatus());
+	}
+
+	public function testFolderRollbackRoutesRequireALoggedInUser(): void {
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn(null);
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->never())->method('rollbackDirectory');
+		$vcsService->expects($this->never())->method('getDirectorySnapshots');
+
+		$controller = new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $userSession, $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$this->assertSame(401, $controller->rollbackDirectory('docs', 5)->getStatus());
+		$this->assertSame(401, $controller->getDirectoryRollbackDiff('docs', 5)->getStatus());
+		$this->assertSame(401, $controller->getDirectorySnapshots('docs')->getStatus());
+	}
+
+	public function testRollbackDirectoryReturnsBadRequestForAPathCoreRefuses(): void {
+		[$controller, $vcsService] = $this->folderRollbackController(null, new NotPermittedException());
+		$vcsService->expects($this->never())->method('rollbackDirectory');
+
+		$response = $controller->rollbackDirectory('../../etc', 5);
+
+		$this->assertSame(400, $response->getStatus());
+		$this->assertSame('Folder not found: ../../etc', $response->getData()['message']);
+	}
+
+	public function testRollbackDirectoryRejectsRemoteStorageAndGroupFolders(): void {
+		$remote = $this->createMock(IStorage::class);
+		$remote->method('isLocal')->willReturn(false);
+		[$controller, $vcsService] = $this->folderRollbackController($this->docsFolderNode($remote), null);
+		$vcsService->expects($this->never())->method('rollbackDirectory');
+		$response = $controller->rollbackDirectory('docs', 5);
+		$this->assertSame(400, $response->getStatus());
+		$this->assertStringContainsString('not on local storage', $response->getData()['message']);
+
+		$groupFolderStorage = $this->createMock(IStorage::class);
+		$groupFolderStorage->method('isLocal')->willReturn(true);
+		$groupFolderStorage->method('getId')->willReturn('local::/data/__groupfolders/1/');
+		[$controller, $vcsService] = $this->folderRollbackController($this->docsFolderNode($groupFolderStorage), null);
+		$vcsService->expects($this->never())->method('rollbackDirectory');
+		$response = $controller->rollbackDirectory('Team', 5);
+		$this->assertSame(400, $response->getStatus());
+		$this->assertStringContainsString('group folders, shared folders and external storages are not supported', $response->getData()['message']);
+	}
+
+	public function testRollbackDirectoryRejectsAFile(): void {
+		$storage = $this->createMock(IStorage::class);
+		$storage->method('isLocal')->willReturn(true);
+		$file = $this->createMock(Node::class);
+		$file->method('getStorage')->willReturn($storage);
+		[$controller, $vcsService] = $this->folderRollbackController($file, null);
+		$vcsService->expects($this->never())->method('rollbackDirectory');
+
+		$response = $controller->rollbackDirectory('docs/a.txt', 5);
+
+		$this->assertSame(400, $response->getStatus());
+		$this->assertSame('Not a folder: docs/a.txt', $response->getData()['message']);
+	}
+
+	public function testRollbackDirectorySurfacesServiceFailureAsBadRequestWithoutRefreshingCache(): void {
+		$updater = $this->createMock(IUpdater::class);
+		$updater->expects($this->never())->method('update');
+		[$controller, $vcsService] = $this->folderRollbackController(null, new NotFoundException(), $updater);
+		$vcsService->method('rollbackDirectory')->willReturn([
+			'success' => false,
+			'message' => 'This folder is already at the selected point in time.',
+		]);
+
+		$response = $controller->rollbackDirectory('docs', 5);
+
+		$this->assertSame(400, $response->getStatus());
+		$this->assertSame('This folder is already at the selected point in time.', $response->getData()['message']);
+	}
+
+	public function testGetDirectoryRollbackDiffReturnsDiffAndSummary(): void {
+		$storage = $this->createMock(IStorage::class);
+		$storage->method('isLocal')->willReturn(true);
+		$storage->method('getId')->willReturn('home::testuser');
+		[$controller, $vcsService] = $this->folderRollbackController($this->docsFolderNode($storage), null, null, $storage);
+		$vcsService->expects($this->once())->method('getDirectoryRollbackDiff')
+			->with('/data/testuser/files', 'docs', 5, 'testuser')
+			->willReturn([
+				'success' => true,
+				'message' => '',
+				'diff' => "diff --git a/docs/a.txt b/docs/a.txt\n",
+				'binary' => false,
+				'truncated' => false,
+				'fileCount' => 2,
+				'skippedRenamed' => ['docs/z.txt'],
+			]);
+
+		$response = $controller->getDirectoryRollbackDiff('docs', 5);
+
+		$this->assertSame(200, $response->getStatus());
+		$data = $response->getData();
+		$this->assertSame("diff --git a/docs/a.txt b/docs/a.txt\n", $data['diff']);
+		$this->assertSame(2, $data['fileCount']);
+		$this->assertSame(['docs/z.txt'], $data['skippedRenamed']);
+	}
+
+	public function testGetDirectorySnapshotsReturnsTimelineWithFilePaths(): void {
+		[$controller, $vcsService] = $this->folderRollbackController(null, null);
+		$snapshot = new Snapshot();
+		$snapshot->setId(5);
+		$snapshot->setFilePath('/docs/a.txt');
+		$snapshot->setCommitHash('abc1234');
+		$snapshot->setMessage('Edit');
+		$snapshot->setStatus('committed');
+		$snapshot->setCreatedAt(1720000000);
+		$vcsService->method('getDirectorySnapshots')->with('testuser', 'docs')->willReturn([$snapshot]);
+
+		$response = $controller->getDirectorySnapshots('docs');
+
+		$this->assertSame(200, $response->getStatus());
+		$entry = $response->getData()['snapshots'][0];
+		$this->assertSame(5, $entry['id']);
+		$this->assertSame('docs/a.txt', $entry['filePath']);
+		$this->assertSame('abc1234', $entry['commitHash']);
+	}
 }

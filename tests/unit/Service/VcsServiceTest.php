@@ -2213,4 +2213,317 @@ final class VcsServiceTest extends TestCase {
 		$this->assertFalse($result['success']);
 		$this->assertSame('No valid file selected.', $result['message']);
 	}
+
+	// ---- Folder rollback (rollbackDirectory / getDirectoryRollbackDiff / getDirectorySnapshots) ----
+
+	private function initFolderRollbackRepository(): void {
+		$this->tmpRepoPath = $this->createWorkingTree();
+		exec($this->gitInitCommand());
+		exec($this->gitCommand() . ' config user.email "test@example.com"');
+		exec($this->gitCommand() . ' config user.name "Test"');
+	}
+
+	/**
+	 * Writes $files (path => content, or null to delete), commits everything and returns
+	 * the new HEAD hash.
+	 * @param array<string, string|null> $files
+	 */
+	private function commitFiles(array $files, string $message): string {
+		foreach ($files as $path => $content) {
+			$absolute = $this->tmpRepoPath . '/' . $path;
+			if ($content === null) {
+				unlink($absolute);
+				continue;
+			}
+			if (!is_dir(dirname($absolute))) {
+				mkdir(dirname($absolute), 0755, true);
+			}
+			file_put_contents($absolute, $content);
+		}
+		exec($this->gitCommand() . ' add -A');
+		exec($this->gitCommand() . ' commit -q -m ' . escapeshellarg($message));
+		$output = [];
+		exec($this->gitCommand() . ' rev-parse HEAD', $output);
+
+		return trim($output[0]);
+	}
+
+	private function makeSnapshot(int $id, string $path, string $hash, ?int $fileId, string $status = 'committed'): Snapshot {
+		$snapshot = new Snapshot();
+		$snapshot->setId($id);
+		$snapshot->setUserId('testuser');
+		$snapshot->setFilePath($path);
+		$snapshot->setCommitHash($hash);
+		$snapshot->setMessage('Snapshot ' . $id);
+		$snapshot->setStatus($status);
+		$snapshot->setFileId($fileId);
+		// Deliberately identical for every row: the planner must order by the mapper's
+		// newest-first position (created_at DESC, id DESC), never by timestamp alone.
+		$snapshot->setCreatedAt(1720000000);
+
+		return $snapshot;
+	}
+
+	/**
+	 * A mapper whose findAllForUser() returns $newestFirst and which records every
+	 * inserted row into $inserted.
+	 * @param list<Snapshot> $newestFirst
+	 * @param list<Snapshot> $inserted
+	 */
+	private function folderRollbackService(array $newestFirst, array &$inserted): VcsService {
+		$logger = $this->createMock(LoggerInterface::class);
+		$timeFactory = $this->createMock(ITimeFactory::class);
+		$timeFactory->method('getTime')->willReturn(1720000100);
+
+		$snapshotMapper = $this->createMock(SnapshotMapper::class);
+		$snapshotMapper->method('findAllForUser')->with('testuser')->willReturn($newestFirst);
+		$snapshotMapper->method('findLatestForFileId')->willReturnCallback(
+			static function (string $userId, int $fileId) use ($newestFirst): ?Snapshot {
+				foreach ($newestFirst as $snapshot) {
+					if ($snapshot->getFileId() === $fileId) {
+						return $snapshot;
+					}
+				}
+				return null;
+			},
+		);
+		$snapshotMapper->method('insert')->willReturnCallback(
+			static function (Snapshot $snapshot) use (&$inserted): Snapshot {
+				$inserted[] = $snapshot;
+				return $snapshot;
+			},
+		);
+
+		return new VcsService($logger, $snapshotMapper, $timeFactory);
+	}
+
+	/**
+	 * Two commits: the first creates docs/a.txt, docs/sub/b.txt and root.txt; the second
+	 * changes all three and adds docs/new.txt. Returns the snapshot list newest first.
+	 * @return list<Snapshot>
+	 */
+	private function buildTwoCommitFolderHistory(): array {
+		$first = $this->commitFiles(['docs/a.txt' => "a1\n", 'docs/sub/b.txt' => "b1\n", 'root.txt' => "r1\n"], 'First');
+		$second = $this->commitFiles(['docs/a.txt' => "a2\n", 'docs/sub/b.txt' => "b2\n", 'root.txt' => "r2\n", 'docs/new.txt' => "n1\n"], 'Second');
+
+		return [
+			$this->makeSnapshot(7, 'root.txt', $second, 12),
+			$this->makeSnapshot(6, 'docs/new.txt', $second, 13),
+			$this->makeSnapshot(5, 'docs/sub/b.txt', $second, 11),
+			$this->makeSnapshot(4, 'docs/a.txt', $second, 10),
+			$this->makeSnapshot(3, 'root.txt', $first, 12),
+			$this->makeSnapshot(2, 'docs/sub/b.txt', $first, 11),
+			$this->makeSnapshot(1, 'docs/a.txt', $first, 10),
+		];
+	}
+
+	private function commitCount(): int {
+		$output = [];
+		exec($this->gitCommand() . ' rev-list --count HEAD', $output);
+
+		return (int)trim($output[0]);
+	}
+
+	public function testRollbackDirectoryRestoresFilesAcrossSubfoldersInOneCommitAndLeavesNewerFilesAlone(): void {
+		$this->initFolderRollbackRepository();
+		$snapshots = $this->buildTwoCommitFolderHistory();
+		$inserted = [];
+		$service = $this->folderRollbackService($snapshots, $inserted);
+
+		$result = $service->rollbackDirectory($this->tmpRepoPath, 'docs', 2, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame("a1\n", file_get_contents($this->tmpRepoPath . '/docs/a.txt'));
+		$this->assertSame("b1\n", file_get_contents($this->tmpRepoPath . '/docs/sub/b.txt'));
+		// First committed after the chosen moment: left alone, never deleted.
+		$this->assertSame("n1\n", file_get_contents($this->tmpRepoPath . '/docs/new.txt'));
+		// Outside the folder.
+		$this->assertSame("r2\n", file_get_contents($this->tmpRepoPath . '/root.txt'));
+		$this->assertSame(3, $this->commitCount());
+		$this->assertSame(['docs/a.txt', 'docs/sub/b.txt'], $result['restoredPaths']);
+
+		$this->assertCount(2, $inserted);
+		$byPath = [];
+		foreach ($inserted as $snapshot) {
+			$byPath[$snapshot->getFilePath()] = $snapshot;
+		}
+		$this->assertSame('rolled_back', $byPath['docs/a.txt']->getStatus());
+		$this->assertSame(10, $byPath['docs/a.txt']->getFileId());
+		$this->assertSame(4, $byPath['docs/a.txt']->getParentSnapshotId());
+		$this->assertSame(11, $byPath['docs/sub/b.txt']->getFileId());
+		$this->assertSame(5, $byPath['docs/sub/b.txt']->getParentSnapshotId());
+	}
+
+	public function testRollbackDirectoryAtRootOnlyRestoresTopLevelFiles(): void {
+		$this->initFolderRollbackRepository();
+		$snapshots = $this->buildTwoCommitFolderHistory();
+		$inserted = [];
+		$service = $this->folderRollbackService($snapshots, $inserted);
+
+		$result = $service->rollbackDirectory($this->tmpRepoPath, '/', 3, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame("r1\n", file_get_contents($this->tmpRepoPath . '/root.txt'));
+		$this->assertSame("a2\n", file_get_contents($this->tmpRepoPath . '/docs/a.txt'));
+		$this->assertSame(['root.txt'], $result['restoredPaths']);
+	}
+
+	public function testRollbackDirectoryReportsAlreadyAtSelectedPointWithoutCommitting(): void {
+		$this->initFolderRollbackRepository();
+		$snapshots = $this->buildTwoCommitFolderHistory();
+		$inserted = [];
+		$service = $this->folderRollbackService($snapshots, $inserted);
+
+		$result = $service->rollbackDirectory($this->tmpRepoPath, 'docs', 6, 'testuser');
+
+		$this->assertFalse($result['success']);
+		$this->assertSame('This folder is already at the selected point in time.', $result['message']);
+		$this->assertSame(2, $this->commitCount());
+		$this->assertSame([], $inserted);
+	}
+
+	public function testRollbackDirectoryRejectsAnchorOutsideFolderOrNotOwnedByUser(): void {
+		$this->initFolderRollbackRepository();
+		$snapshots = $this->buildTwoCommitFolderHistory();
+		$inserted = [];
+		$service = $this->folderRollbackService($snapshots, $inserted);
+
+		$outside = $service->rollbackDirectory($this->tmpRepoPath, 'docs', 3, 'testuser');
+		$this->assertFalse($outside['success']);
+		$this->assertSame('Snapshot does not belong to this folder.', $outside['message']);
+
+		// Not in this user's own snapshot list, which is how another user's row looks.
+		$foreign = $service->rollbackDirectory($this->tmpRepoPath, 'docs', 999, 'testuser');
+		$this->assertFalse($foreign['success']);
+		$this->assertSame('Snapshot not found.', $foreign['message']);
+
+		$escaping = $service->rollbackDirectory($this->tmpRepoPath, 'docs/../..', 2, 'testuser');
+		$this->assertFalse($escaping['success']);
+		$this->assertSame('No valid folder selected.', $escaping['message']);
+
+		$this->assertSame(2, $this->commitCount());
+		$this->assertSame("a2\n", file_get_contents($this->tmpRepoPath . '/docs/a.txt'));
+	}
+
+	public function testRollbackDirectoryRecreatesFileDeletedSinceButNeverDeletesFileThatDidNotExistThen(): void {
+		$this->initFolderRollbackRepository();
+		$first = $this->commitFiles(['docs/a.txt' => "a1\n", 'docs/c.txt' => "c1\n", 'docs/gone.txt' => "g1\n"], 'First');
+		$second = $this->commitFiles(['docs/a.txt' => null, 'docs/c.txt' => "c2\n"], 'Delete a');
+		$third = $this->commitFiles(['docs/a.txt' => "a3\n", 'docs/gone.txt' => null], 'Recreate a, delete gone');
+
+		$snapshots = [
+			$this->makeSnapshot(7, 'docs/gone.txt', $third, 30, 'deleted'),
+			$this->makeSnapshot(6, 'docs/a.txt', $third, 10),
+			$this->makeSnapshot(5, 'docs/c.txt', $second, 20),
+			$this->makeSnapshot(4, 'docs/a.txt', $second, 10, 'deleted'),
+			$this->makeSnapshot(3, 'docs/gone.txt', $first, 30),
+			$this->makeSnapshot(2, 'docs/c.txt', $first, 20),
+			$this->makeSnapshot(1, 'docs/a.txt', $first, 10),
+		];
+		$inserted = [];
+		$service = $this->folderRollbackService($snapshots, $inserted);
+
+		// Anchor = a's deletion. At that moment a.txt didn't exist, so the a.txt on disk
+		// now is left alone; gone.txt existed (and is deleted now), so it comes back.
+		$result = $service->rollbackDirectory($this->tmpRepoPath, 'docs', 4, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame("a3\n", file_get_contents($this->tmpRepoPath . '/docs/a.txt'));
+		$this->assertSame("g1\n", file_get_contents($this->tmpRepoPath . '/docs/gone.txt'));
+		$this->assertSame("c1\n", file_get_contents($this->tmpRepoPath . '/docs/c.txt'));
+		$this->assertSame(['docs/c.txt', 'docs/gone.txt'], $result['restoredPaths']);
+	}
+
+	public function testRollbackDirectorySkipsAndReportsFilesRenamedSince(): void {
+		$this->initFolderRollbackRepository();
+		$first = $this->commitFiles(['docs/a.txt' => "a1\n", 'docs/c.txt' => "c1\n"], 'First');
+		exec($this->gitCommand() . ' mv docs/a.txt docs/z.txt');
+		$second = $this->commitFiles(['docs/c.txt' => "c2\n"], 'Rename a, change c');
+
+		$snapshots = [
+			$this->makeSnapshot(4, 'docs/c.txt', $second, 20),
+			$this->makeSnapshot(3, 'docs/z.txt', $second, 10),
+			$this->makeSnapshot(2, 'docs/c.txt', $first, 20),
+			$this->makeSnapshot(1, 'docs/a.txt', $first, 10),
+		];
+		$inserted = [];
+		$service = $this->folderRollbackService($snapshots, $inserted);
+
+		// Anchor = c's first snapshot, at which a.txt (now z.txt) still had its old name.
+		$result = $service->rollbackDirectory($this->tmpRepoPath, 'docs', 2, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame(['docs/z.txt'], $result['skippedRenamed']);
+		$this->assertStringContainsString('1 renamed file(s) were skipped', $result['message']);
+		$this->assertSame("c1\n", file_get_contents($this->tmpRepoPath . '/docs/c.txt'));
+		$this->assertFileDoesNotExist($this->tmpRepoPath . '/docs/a.txt');
+		$this->assertSame("a1\n", file_get_contents($this->tmpRepoPath . '/docs/z.txt'));
+	}
+
+	public function testRollbackDirectoryTreatsGlobCharactersInFileNamesLiterally(): void {
+		$this->initFolderRollbackRepository();
+		$first = $this->commitFiles(['docs/report-*.txt' => "s1\n", 'docs/report-private.txt' => "p1\n"], 'First');
+		$second = $this->commitFiles(['docs/report-*.txt' => "s2\n", 'docs/report-private.txt' => "p2\n"], 'Second');
+		// Never committed: would be destroyed if the glob matched its sibling.
+		file_put_contents($this->tmpRepoPath . '/docs/report-private.txt', "p3 uncommitted\n");
+
+		$snapshots = [
+			$this->makeSnapshot(2, 'docs/report-*.txt', $second, 10),
+			$this->makeSnapshot(1, 'docs/report-*.txt', $first, 10),
+		];
+		$inserted = [];
+		$service = $this->folderRollbackService($snapshots, $inserted);
+
+		$result = $service->rollbackDirectory($this->tmpRepoPath, 'docs', 1, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame("s1\n", file_get_contents($this->tmpRepoPath . '/docs/report-*.txt'));
+		$this->assertSame("p3 uncommitted\n", file_get_contents($this->tmpRepoPath . '/docs/report-private.txt'));
+
+		$output = [];
+		exec($this->gitCommand() . ' show --name-only --format= HEAD', $output);
+		$this->assertSame(['docs/report-*.txt'], array_values(array_filter($output)));
+	}
+
+	public function testGetDirectoryRollbackDiffShowsEveryFileWithoutTouchingTheWorkingTree(): void {
+		$this->initFolderRollbackRepository();
+		$snapshots = $this->buildTwoCommitFolderHistory();
+		$inserted = [];
+		$service = $this->folderRollbackService($snapshots, $inserted);
+
+		$result = $service->getDirectoryRollbackDiff($this->tmpRepoPath, 'docs', 2, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		// `-R` swaps git's a/ and b/ prefixes in the header.
+		$this->assertStringContainsString('diff --git b/docs/a.txt a/docs/a.txt', $result['diff']);
+		$this->assertStringContainsString('diff --git b/docs/sub/b.txt a/docs/sub/b.txt', $result['diff']);
+		$this->assertStringContainsString("-a2\n+a1", $result['diff']);
+		$this->assertStringNotContainsString('docs/new.txt', $result['diff']);
+		$this->assertFalse($result['binary']);
+		$this->assertSame(2, $result['fileCount']);
+		$this->assertSame([], $result['skippedRenamed']);
+
+		$this->assertSame("a2\n", file_get_contents($this->tmpRepoPath . '/docs/a.txt'));
+		$status = [];
+		exec($this->gitCommand() . ' status --porcelain', $status);
+		$this->assertSame([], $status);
+		$this->assertSame([], $inserted);
+	}
+
+	public function testGetDirectorySnapshotsReturnsOnlyFolderSnapshotsNewestFirst(): void {
+		$snapshots = [
+			$this->makeSnapshot(4, 'root.txt', 'aaaaaaa', 3),
+			$this->makeSnapshot(3, 'docs/sub/b.txt', 'aaaaaaa', 2),
+			$this->makeSnapshot(2, 'docsother/x.txt', 'aaaaaaa', 4),
+			$this->makeSnapshot(1, 'docs/a.txt', 'aaaaaaa', 1),
+		];
+		$inserted = [];
+		$service = $this->folderRollbackService($snapshots, $inserted);
+
+		$ids = array_map(static fn (Snapshot $s): int => $s->getId(), $service->getDirectorySnapshots('testuser', 'docs'));
+		$this->assertSame([3, 1], $ids);
+
+		$rootIds = array_map(static fn (Snapshot $s): int => $s->getId(), $service->getDirectorySnapshots('testuser', '/'));
+		$this->assertSame([4], $rootIds);
+	}
 }

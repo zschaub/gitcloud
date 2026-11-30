@@ -6,11 +6,13 @@ import NcButton from '@nextcloud/vue/components/NcButton'
 import NcDialog from '@nextcloud/vue/components/NcDialog'
 import CommitDialog from './components/CommitDialog.vue'
 import RollbackPanel from './components/RollbackPanel.vue'
+import DirectoryRollbackPanel from './components/DirectoryRollbackPanel.vue'
 import FolderOutlineIcon from '@mdi/svg/svg/folder-outline.svg?raw'
 import ChevronRightIcon from '@mdi/svg/svg/chevron-right.svg?raw'
 import FileDocumentOutlineIcon from '@mdi/svg/svg/file-document-outline.svg?raw'
 import ClockOutlineIcon from '@mdi/svg/svg/clock-outline.svg?raw'
 import LinkOffIcon from '@mdi/svg/svg/link-off.svg?raw'
+import FolderClockOutlineIcon from '@mdi/svg/svg/folder-clock-outline.svg?raw'
 import { ref, computed, onMounted } from 'vue'
 import axios from '@nextcloud/axios'
 import { generateOcsUrl } from '@nextcloud/router'
@@ -254,6 +256,8 @@ function onCommitted() {
 }
 
 const rollbackPanelOpen = ref(false)
+// The folder rollback drawer always targets the currently selected directory.
+const directoryRollbackOpen = ref(false)
 const rollbackPanelFilePath = ref<string | null>(null)
 
 function openRollbackForFile(file: string) {
@@ -475,12 +479,20 @@ const untrackConfirmButtons = useConfirmButtons({
 						<NcButton variant="tertiary" class="back-button" @click="deselectDirectory">
 							← Back to Overview
 						</NcButton>
-						<NcButton variant="tertiary" @click="requestUntrackDirectory">
-							<template #icon>
-								<span class="file-row__history-icon" aria-hidden="true" v-html="LinkOffIcon" />
-							</template>
-							Stop tracking this folder
-						</NcButton>
+						<div class="directory-detail__actions">
+							<NcButton variant="tertiary" @click="directoryRollbackOpen = true">
+								<template #icon>
+									<span class="file-row__history-icon" aria-hidden="true" v-html="FolderClockOutlineIcon" />
+								</template>
+								Roll back this folder…
+							</NcButton>
+							<NcButton variant="tertiary" @click="requestUntrackDirectory">
+								<template #icon>
+									<span class="file-row__history-icon" aria-hidden="true" v-html="LinkOffIcon" />
+								</template>
+								Stop tracking this folder
+							</NcButton>
+						</div>
 					</div>
 					<!-- An <h1>, not an <h2>: the only other <h1> lives in the Overview-only
 						branch, so Directory Detail used to start at <h2> with no page heading. -->
@@ -583,6 +595,12 @@ const untrackConfirmButtons = useConfirmButtons({
 				:open="rollbackPanelOpen"
 				:file-path="rollbackPanelFilePath"
 				@update:open="rollbackPanelOpen = $event"
+				@rolled-back="onRolledBack" />
+
+			<DirectoryRollbackPanel
+				:open="directoryRollbackOpen && selectedDirectory !== null"
+				:directory="selectedDirectory"
+				@update:open="directoryRollbackOpen = $event"
 				@rolled-back="onRolledBack" />
 
 			<NcDialog
@@ -901,6 +919,13 @@ h2 {
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+}
+
+.directory-detail__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
 }
 
 .untrack-confirm__message {

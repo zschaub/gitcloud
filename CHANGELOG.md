@@ -5,6 +5,61 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-11-23
+
+### Added
+
+- **Folder rollback to a point in time** (`#GC-Phase4-6`). Until now rollback worked one file at a time: restoring a folder meant opening each file's History separately, and every rollback made its own commit.
+  - Directory Detail has a new **Roll back this folder…** button. It opens a drawer (`DirectoryRollbackPanel.vue`) listing every snapshot of every file in the folder, newest first, with the file name on each entry. **Restore folder to this point** on an entry opens a confirmation that shows the whole diff the rollback will make, file by file, before anything changes.
+  - What gets restored, decided before building:
+    - **Subfolders are included.** At the repository root (`/`), only top-level files are, the same safeguard "Stop tracking this folder" uses. `untrackDirectory()` and the new code now share one `isUnderDirectory()` rule, so the two can't drift apart.
+    - **Each file goes back to its newest snapshot at or before the chosen one.** "Before" is position in the mapper's `created_at DESC, id DESC` order rather than the timestamp alone, so snapshots recorded in the same second still have a defined order (the `#GC-Phase3-Bug-1` lesson).
+    - **Nothing is ever deleted.** A file first committed after the chosen point, or whose snapshot at that point recorded a deletion, is left as it is. A file that is deleted now but existed at that point is recreated.
+    - **A file renamed since is skipped and reported**, both in the preview and in the result message, the same limitation per-file rollback has.
+  - The whole rollback runs under **one repository lock and makes one commit** (`Roll back <dir>/ to snapshot #<id>`), with a `rolled_back` snapshot row for each file that actually changed. Each row is chained to its parent exactly as `rollbackToSnapshot()` does it. Files are checked out one group per commit hash, using `:(literal)` pathspecs, so a file named `report-*.txt` never touches its siblings.
+  - Backend, all attribute routes:
+    - `GET /apps/gitcloud/directory-snapshots` (`directory`): the timeline, at most `VcsService::MAX_DIRECTORY_TIMELINE_ENTRIES` = 500 rows.
+    - `GET /apps/gitcloud/directory-diff` (`directory`, `snapshotId`): read-only and takes no lock. It returns `{diff, binary, truncated, fileCount, skippedRenamed}`.
+    - `POST /apps/gitcloud/rollback-directory` (`directory`, `snapshotId`).
+    - The two that touch the working tree resolve the folder the way `/rollback` resolves a file: a path core refuses (`..`), a folder on non-local storage, one outside the user's own working tree (group folders, shares, external storages), and a path that is a file all get a 400. A folder that no longer exists falls back to its path, so it can still be restored.
+    - After a rollback, the filecache is refreshed for every restored path, so sync clients see the change.
+    - The anchor snapshot is looked up in the user's own snapshot list, which doubles as the ownership check, and it must lie inside the folder.
+  - `SnapshotDiff.vue` gained a `directory` mode. A folder diff spans several files, so each `diff --git` header is kept as a file heading (parsed for both `a/… b/…` and the `b/… a/…` order a reversed diff produces). A binary file shows a short note line rather than blanking the whole preview: `buildDiffResult()` takes a new `$multiFile` flag that skips its whole-diff binary blanking.
+
+Covered by 20 new tests. Nine are `VcsServiceTest` cases against a real temporary repository:
+- restoring files across a subfolder in one commit, leaving a newer file and a file outside the folder alone, with correctly chained `rolled_back` rows;
+- the root folder restoring only top-level files;
+- "already at the selected point in time" making no commit and recording nothing;
+- an anchor outside the folder, one not in the user's list, and a `..` folder all being rejected;
+- a file deleted since being recreated, while a file whose snapshot at that point was a deletion is not deleted;
+- a renamed file being skipped and reported;
+- a glob-named file being restored without touching its sibling's uncommitted content;
+- the preview diff covering both files without modifying the working tree;
+- the timeline's folder filtering, for a subfolder and for the root.
+
+All of them give every row an identical `created_at`, so the ordering is proven to come from list position.
+
+Eleven are `ApiTest` cases:
+- success, with the cache refreshed for each restored path;
+- the root passed as `/` without resolving a node;
+- the fallback for a folder that no longer exists;
+- missing parameters on all three routes, and no user logged in on all three;
+- a path core refuses;
+- remote storage and a group folder;
+- a file rejected as "not a folder";
+- a service failure surfacing as a 400 with no cache refresh;
+- the diff and timeline response shapes.
+
+The full PHPUnit suite, **246 tests, 687 assertions** (up from 226/587), passes on **all three** servers as `www-data` (`master-stable33-1`, `master-stable34-1`, `master-stable35-1`), each md5-checked against the host first. Running it caught one real detail: `git diff -R` writes its header as `diff --git b/… a/…`, which the frontend's file-heading parser now accepts. `composer lint`, `composer cs:check`, `npm run lint`, `npm run typecheck`, `npm run stylelint` and a clean `vite build` all pass, with only the pre-existing kind of `v-html` icon warnings. `composer openapi` was re-run for the three new routes, a purely additive diff.
+
+### Manual verification
+
+- Not driven by the assistant (per AGENTS.md). **For the user to confirm**, in light and dark theme:
+  - **Roll back this folder…** opens the drawer, and the timeline includes snapshots from subfolders, with the right file name on each entry.
+  - The confirmation's diff shows a heading per file, and a renamed file is listed as skipped.
+  - Confirming restores the files, leaves files added later alone, brings back a deleted file, and the dashboard refreshes.
+  - Escape, the focus trap, and focus after the confirm dialog closes all behave as in the per-file History drawer.
+
 ## [0.3.2] - 2026-11-20
 
 ### Added

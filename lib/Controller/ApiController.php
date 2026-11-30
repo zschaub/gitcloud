@@ -1053,6 +1053,266 @@ class ApiController extends OCSController {
 	}
 
 	/**
+	 * Returns the merged snapshot timeline of every file in a folder, newest first, for
+	 * the folder rollback drawer. Subfolders are included, except at the repository root
+	 * ("/"), where only top-level files are.
+	 *
+	 * @param string $directory Directory path, as returned by GET /directories.
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, snapshots: list<array{id: int, filePath: string, commitHash: string, message: string, status: string, createdAt: int, parentSnapshotId: int|null}>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 *
+	 * 200: Snapshots retrieved.
+	 * 400: Missing directory path.
+	 * 401: No user is logged in.
+	 */
+	#[NoAdminRequired]
+	#[ApiRoute(verb: 'GET', url: '/directory-snapshots')]
+	public function getDirectorySnapshots(string $directory = ''): DataResponse {
+		if (trim($directory) === '') {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => 'Missing directory path.',
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		$userId = $this->getUserIdOrErrorResponse();
+		if ($userId instanceof DataResponse) {
+			return $userId;
+		}
+
+		return new DataResponse(
+			[
+				'status' => 'success',
+				'snapshots' => array_map(static fn (Snapshot $snapshot): array => [
+					'id' => $snapshot->getId(),
+					'filePath' => ltrim($snapshot->getFilePath(), '/'),
+					'commitHash' => $snapshot->getCommitHash(),
+					'message' => $snapshot->getMessage(),
+					'status' => $snapshot->getStatus(),
+					'createdAt' => $snapshot->getCreatedAt(),
+					'parentSnapshotId' => $snapshot->getParentSnapshotId(),
+				], $this->vcsService->getDirectorySnapshots($userId, $directory)),
+			],
+			Http::STATUS_OK,
+		);
+	}
+
+	/**
+	 * Previews a folder rollback: the diff from the folder as it is on disk now to how it
+	 * looked right after the chosen snapshot. Read-only.
+	 *
+	 * @param string $directory Directory path, as returned by GET /directories.
+	 * @param int $snapshotId ID of the snapshot marking the point in time to restore to.
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, message: string, diff: string, binary: bool, truncated: bool, fileCount: int, skippedRenamed: list<string>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 *
+	 * 200: Diff computed (possibly empty or truncated).
+	 * 400: Missing or invalid data, or the diff could not be computed.
+	 * 401: No user is logged in.
+	 */
+	#[NoAdminRequired]
+	#[ApiRoute(verb: 'GET', url: '/directory-diff')]
+	public function getDirectoryRollbackDiff(string $directory = '', int $snapshotId = 0): DataResponse {
+		$resolved = $this->resolveDirectoryRollbackOrErrorResponse($directory, $snapshotId);
+		if ($resolved instanceof DataResponse) {
+			return $resolved;
+		}
+		[, $repositoryPath, $relativeDirectory] = $resolved;
+
+		$result = $this->vcsService->getDirectoryRollbackDiff(
+			$repositoryPath,
+			$relativeDirectory,
+			$snapshotId,
+			$this->userSession->getUser()->getUID(),
+		);
+
+		if (!$result['success']) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => $result['message'],
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		return new DataResponse(
+			[
+				'status' => 'success',
+				'message' => $result['message'],
+				'diff' => $result['diff'] ?? '',
+				'binary' => $result['binary'] ?? false,
+				'truncated' => $result['truncated'] ?? false,
+				'fileCount' => $result['fileCount'] ?? 0,
+				'skippedRenamed' => $result['skippedRenamed'] ?? [],
+			],
+			Http::STATUS_OK,
+		);
+	}
+
+	/**
+	 * Rolls back every tracked file in a folder (subfolders included, except at the
+	 * repository root) to how it looked right after the chosen snapshot, as one commit.
+	 * Files added later are left alone and nothing is deleted; files renamed since are
+	 * skipped and reported.
+	 *
+	 * @param string $directory Directory path, as returned by GET /directories.
+	 * @param int $snapshotId ID of the snapshot marking the point in time to restore to.
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, message: string, restoredPaths: list<string>, skippedRenamed: list<string>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 *
+	 * 200: Folder rolled back.
+	 * 400: Missing or invalid data, or the rollback failed.
+	 * 401: No user is logged in.
+	 */
+	#[NoAdminRequired]
+	#[ApiRoute(verb: 'POST', url: '/rollback-directory')]
+	public function rollbackDirectory(string $directory = '', int $snapshotId = 0): DataResponse {
+		$resolved = $this->resolveDirectoryRollbackOrErrorResponse($directory, $snapshotId);
+		if ($resolved instanceof DataResponse) {
+			return $resolved;
+		}
+		[$userFolder, $repositoryPath, $relativeDirectory] = $resolved;
+
+		$result = $this->vcsService->rollbackDirectory(
+			$repositoryPath,
+			$relativeDirectory,
+			$snapshotId,
+			$this->userSession->getUser()->getUID(),
+		);
+
+		if (!$result['success']) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => $result['message'],
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		// As in rollbackSnapshot(): git wrote these files directly on disk, so the
+		// filecache has to be resynced or sync clients never see the restored content.
+		// Done through the user folder's updater, since a restored file may not have had
+		// a node before the rollback (it had been deleted).
+		$updater = $userFolder->getStorage()->getUpdater();
+		foreach ($result['restoredPaths'] ?? [] as $restoredPath) {
+			$updater->update($userFolder->getInternalPath() . '/' . $restoredPath);
+		}
+
+		return new DataResponse(
+			[
+				'status' => 'success',
+				'message' => $result['message'],
+				'restoredPaths' => $result['restoredPaths'] ?? [],
+				'skippedRenamed' => $result['skippedRenamed'] ?? [],
+			],
+			Http::STATUS_OK,
+		);
+	}
+
+	/**
+	 * Shared request handling for the two folder rollback routes, mirroring
+	 * rollbackSnapshot(): resolves the user folder, the repository and the directory,
+	 * rejecting a path core refuses, a folder on non-local storage and one outside the
+	 * user's own working tree. A folder that no longer exists falls back to its path, so
+	 * a folder deleted outright can still be restored from history.
+	 *
+	 * @return array{0: Folder, 1: string, 2: string}|DataResponse The user folder, the
+	 *                                                             repository path, and the
+	 *                                                             repository-relative directory
+	 *                                                             ("/" for the root).
+	 */
+	private function resolveDirectoryRollbackOrErrorResponse(string $directory, int $snapshotId): array|DataResponse {
+		if (trim($directory) === '' || $snapshotId <= 0) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => 'Missing directory path or snapshot ID.',
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		$userFolder = $this->getUserFolderOrErrorResponse();
+		if ($userFolder instanceof DataResponse) {
+			return $userFolder;
+		}
+
+		$repositoryPath = $this->getRepositoryPathOrErrorResponse($userFolder);
+		if ($repositoryPath instanceof DataResponse) {
+			return $repositoryPath;
+		}
+
+		if (trim($directory, '/') === '') {
+			return [$userFolder, $repositoryPath, '/'];
+		}
+
+		try {
+			$node = $userFolder->get($directory);
+		} catch (NotPermittedException) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => sprintf('Folder not found: %s', $directory),
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		} catch (NotFoundException) {
+			// VcsService only needs the path: it authorizes through the user's own
+			// snapshot rows, and git can recreate the folder's files from history.
+			return [$userFolder, $repositoryPath, trim($directory, '/')];
+		}
+
+		if (!$node instanceof Folder) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => sprintf('Not a folder: %s', $directory),
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		if (!$node->getStorage()->isLocal()) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => sprintf('Folder is not on local storage: %s', $directory),
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		if (!WorkingTree::contains($node, $userFolder)) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => sprintf(
+						'GitCloud can only track files in your personal files - group folders, shared folders and external storages are not supported: %s',
+						$directory,
+					),
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		$relativeDirectory = $userFolder->getRelativePath($node->getPath());
+		if ($relativeDirectory === null) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => sprintf('Folder not found: %s', $directory),
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+		$relativeDirectory = trim($relativeDirectory, '/');
+
+		return [$userFolder, $repositoryPath, $relativeDirectory === '' ? '/' : $relativeDirectory];
+	}
+
+	/**
 	 * Stops GitCloud from tracking a single file - deletes its recorded snapshot
 	 * history so it stops appearing on the dashboard and stops reacting to further
 	 * changes. The file itself, and any Git history already committed for it, is

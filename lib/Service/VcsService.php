@@ -107,6 +107,9 @@ class VcsService {
 	 */
 	public const MAX_DIFF_LENGTH = 200000;
 
+	/** getDirectorySnapshots(): most snapshot rows returned for one folder's rollback timeline. */
+	public const MAX_DIRECTORY_TIMELINE_ENTRIES = 500;
+
 	/** getWorkingTreeChanges(): the file differs from its last commit and has a text diff. */
 	public const WORKING_TREE_TEXT = 'text';
 	/** getWorkingTreeChanges(): the file differs from its last commit, but not as text. */
@@ -1043,6 +1046,306 @@ class VcsService {
 	}
 
 	/**
+	 * The snapshots of every file inside $directory, newest first, for the folder rollback
+	 * timeline. Subfolders are included, except at the repository root, where only
+	 * top-level files are, the same rule untrackDirectory() applies. Capped at
+	 * MAX_DIRECTORY_TIMELINE_ENTRIES so a busy folder can't ship an unbounded list.
+	 * @return list<Snapshot>
+	 */
+	public function getDirectorySnapshots(string $userId, string $directory): array {
+		$snapshots = [];
+		foreach ($this->allSnapshotsForUser($userId) as $snapshot) {
+			if ($this->isUnderDirectory(ltrim($snapshot->getFilePath(), '/'), $directory)) {
+				$snapshots[] = $snapshot;
+				if (count($snapshots) >= self::MAX_DIRECTORY_TIMELINE_ENTRIES) {
+					break;
+				}
+			}
+		}
+
+		return $snapshots;
+	}
+
+	/**
+	 * Previews a folder rollback, read-only: the diff from the folder as it is on disk
+	 * now to how it looked right after snapshot $snapshotId, i.e. exactly what
+	 * rollbackDirectory() would change. Unlike getSnapshotDiff() the diff spans several
+	 * files, so binary files stay in it as git's own "Binary files differ" lines rather
+	 * than blanking the whole preview.
+	 * @return array{success: bool, message: string, diff?: string, binary?: bool, truncated?: bool, fileCount?: int, skippedRenamed?: list<string>}
+	 */
+	public function getDirectoryRollbackDiff(string $repositoryPath, string $directory, int $snapshotId, string $userId): array {
+		$precheck = $this->checkDirectoryRollbackTarget($repositoryPath, $directory);
+		if ($precheck !== null) {
+			return $precheck;
+		}
+
+		$plan = $this->planDirectoryRollback($directory, $snapshotId, $userId);
+		if (!$plan['success']) {
+			return ['success' => false, 'message' => $plan['message']];
+		}
+
+		$diffs = [];
+		foreach ($plan['groups'] as $commitHash => $paths) {
+			$result = $this->runGit($repositoryPath, array_merge(
+				['diff', '--no-color', '--no-ext-diff', '--no-textconv', '-R', (string)$commitHash, '--'],
+				$this->literalPathspecs($paths),
+			));
+			if (!$result['success']) {
+				$this->logger->warning(sprintf('git diff failed previewing a folder rollback to snapshot #%d: %s', $snapshotId, $result['output']));
+				return ['success' => false, 'message' => sprintf('Failed to compare the folder: %s', $this->summariseGitOutput($result['output']))];
+			}
+			if ($result['output'] !== '') {
+				$diffs[] = $result['output'];
+			}
+		}
+
+		return array_merge($this->buildDiffResult(implode("\n", $diffs), false, true), [
+			'fileCount' => count($plan['targets']),
+			'skippedRenamed' => $plan['skippedRenamed'],
+		]);
+	}
+
+	/**
+	 * Restores every tracked file inside $directory (subfolders included, except at the
+	 * repository root) to how it looked right after snapshot $snapshotId, as one commit.
+	 * Files first committed after that point, and files that didn't exist at it, are left
+	 * alone, so a folder rollback never deletes anything. A file that has been renamed
+	 * since is skipped and reported, the same limitation per-file rollback has. A file
+	 * that is deleted now but existed at that point is recreated.
+	 *
+	 * Runs as a single locked sequence rather than calling rollbackToSnapshot() per file,
+	 * since withRepositoryLock() does not nest.
+	 * @return array{success: bool, message: string, restoredPaths?: list<string>, skippedRenamed?: list<string>}
+	 */
+	public function rollbackDirectory(string $repositoryPath, string $directory, int $snapshotId, string $userId): array {
+		$precheck = $this->checkDirectoryRollbackTarget($repositoryPath, $directory);
+		if ($precheck !== null) {
+			return $precheck;
+		}
+
+		$plan = $this->planDirectoryRollback($directory, $snapshotId, $userId);
+		if (!$plan['success']) {
+			return ['success' => false, 'message' => $plan['message']];
+		}
+
+		$label = $this->directoryLabel($directory);
+
+		return $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $plan, $label, $snapshotId, $userId): array {
+			foreach ($plan['groups'] as $commitHash => $paths) {
+				$checkoutResult = $this->runGit($repositoryPath, array_merge(['checkout', (string)$commitHash, '--'], $this->literalPathspecs($paths)));
+				if (!$checkoutResult['success']) {
+					$this->logger->warning(sprintf('git checkout failed during folder rollback: %s', $checkoutResult['output']));
+					return ['success' => false, 'message' => sprintf('Failed to restore files: %s', $this->summariseGitOutput($checkoutResult['output']))];
+				}
+			}
+
+			$allPaths = array_keys($plan['targets']);
+			$addResult = $this->runGit($repositoryPath, array_merge(['add', '--'], $this->literalPathspecs($allPaths)));
+			if (!$addResult['success']) {
+				$this->logger->warning(sprintf('git add failed during folder rollback: %s', $addResult['output']));
+				return ['success' => false, 'message' => sprintf('Failed to stage restored files: %s', $this->summariseGitOutput($addResult['output']))];
+			}
+
+			$stagedDiffResult = $this->runGit($repositoryPath, ['diff', '--cached', '--quiet']);
+			if ($stagedDiffResult['success']) {
+				return ['success' => false, 'message' => 'This folder is already at the selected point in time.'];
+			}
+
+			$changedResult = $this->runGit($repositoryPath, ['diff', '--cached', '--name-only', '-z']);
+			$changedPaths = $changedResult['success']
+				? array_values(array_filter(explode("\0", $changedResult['output']), static fn (string $path): bool => $path !== ''))
+				: $allPaths;
+
+			$message = sprintf('Roll back %s to snapshot #%d', $label, $snapshotId);
+			$commitResult = $this->runGit($repositoryPath, ['commit', '-m', $message]);
+			if (!$commitResult['success']) {
+				$this->logger->info(sprintf('git commit did not succeed during folder rollback: %s', $commitResult['output']));
+				return ['success' => false, 'message' => sprintf('Failed to commit restored files: %s', $this->summariseGitOutput($commitResult['output']))];
+			}
+
+			$newCommitHash = $this->readHeadCommitHash($repositoryPath, 'after folder rollback');
+
+			$restoredPaths = [];
+			foreach ($changedPaths as $path) {
+				$target = $plan['targets'][$path] ?? null;
+				if ($target === null) {
+					continue;
+				}
+				// Chained exactly as rollbackToSnapshot() chains a single file.
+				$fileId = $target->getFileId();
+				$parentSnapshot = $fileId !== null
+					? $this->snapshotMapper->findLatestForFileId($userId, $fileId)
+					: ($this->getSnapshotsForFile($userId, $target->getFilePath())[0] ?? null);
+				$this->createSnapshotRecord($userId, $path, $newCommitHash, $message, $parentSnapshot?->getId(), 'rolled_back', $fileId);
+				$restoredPaths[] = $path;
+			}
+
+			$this->logger->info(sprintf('Rolled back %d file(s) in %s to snapshot #%d', count($restoredPaths), $label, $snapshotId));
+
+			$resultMessage = sprintf('Rolled back %d file(s) in %s to the selected point in time.', count($restoredPaths), $label);
+			if ($plan['skippedRenamed'] !== []) {
+				$resultMessage .= sprintf(' %d renamed file(s) were skipped; roll those back individually from their History.', count($plan['skippedRenamed']));
+			}
+
+			return [
+				'success' => true,
+				'message' => $resultMessage,
+				'restoredPaths' => $restoredPaths,
+				'skippedRenamed' => $plan['skippedRenamed'],
+			];
+		});
+	}
+
+	/**
+	 * Checks shared by getDirectoryRollbackDiff() and rollbackDirectory() before any
+	 * snapshot lookup. Returns an error result, or null when the target is usable.
+	 * @return array{success: false, message: string}|null
+	 */
+	private function checkDirectoryRollbackTarget(string $repositoryPath, string $directory): ?array {
+		$trimmed = trim($directory, '/');
+		if (trim($directory) === '' || ($trimmed !== '' && $this->escapesRepository($trimmed))) {
+			return ['success' => false, 'message' => 'No valid folder selected.'];
+		}
+
+		if (!is_dir($repositoryPath)) {
+			$this->logger->warning(sprintf('Repository path does not exist: %s', $repositoryPath));
+			return ['success' => false, 'message' => 'Repository path does not exist.'];
+		}
+
+		if (!$this->hasRepository($repositoryPath)) {
+			return ['success' => false, 'message' => 'Repository has not been initialized yet.'];
+		}
+
+		return null;
+	}
+
+	/**
+	 * Works out what a folder rollback to snapshot $snapshotId would restore. The anchor
+	 * is located by its position in the user's newest-first snapshot list rather than by
+	 * its timestamp, so two snapshots recorded in the same second still have a defined
+	 * order (`created_at DESC, id DESC`). Each file - identified by file id, or by path
+	 * for legacy rows without one - is restored to its first snapshot at or after that
+	 * position, i.e. its newest one at or before the chosen moment.
+	 * @return array{success: bool, message: string, groups: array<string, list<string>>, targets: array<string, Snapshot>, skippedRenamed: list<string>}
+	 */
+	private function planDirectoryRollback(string $directory, int $snapshotId, string $userId): array {
+		$empty = ['groups' => [], 'targets' => [], 'skippedRenamed' => []];
+		$snapshots = array_values($this->allSnapshotsForUser($userId));
+
+		$anchorIndex = null;
+		foreach ($snapshots as $index => $snapshot) {
+			if ($snapshot->getId() === $snapshotId) {
+				$anchorIndex = $index;
+				break;
+			}
+		}
+
+		// The list is already scoped to $userId, so finding the anchor in it is also the
+		// ownership check.
+		if ($anchorIndex === null) {
+			return ['success' => false, 'message' => 'Snapshot not found.'] + $empty;
+		}
+
+		if (!$this->isUnderDirectory(ltrim($snapshots[$anchorIndex]->getFilePath(), '/'), $directory)) {
+			return ['success' => false, 'message' => 'Snapshot does not belong to this folder.'] + $empty;
+		}
+
+		$latest = [];
+		$target = [];
+		$targetIndex = [];
+		foreach ($snapshots as $index => $snapshot) {
+			$fileId = $snapshot->getFileId();
+			$key = $fileId !== null ? 'id:' . $fileId : 'path:' . ltrim($snapshot->getFilePath(), '/');
+			$latest[$key] ??= $snapshot;
+			if ($index >= $anchorIndex && !isset($target[$key])) {
+				$target[$key] = $snapshot;
+				$targetIndex[$key] = $index;
+			}
+		}
+
+		$targets = [];
+		$chosenIndex = [];
+		$skippedRenamed = [];
+		foreach ($latest as $key => $current) {
+			$currentPath = ltrim($current->getFilePath(), '/');
+			if ($currentPath === '' || $this->escapesRepository($currentPath) || !$this->isUnderDirectory($currentPath, $directory)) {
+				continue;
+			}
+
+			$snapshot = $target[$key] ?? null;
+			// No snapshot at or before the chosen moment: the file is newer, leave it alone.
+			// One that recorded a deletion: the file didn't exist then, and a folder
+			// rollback never deletes.
+			if ($snapshot === null || $snapshot->getStatus() === 'deleted') {
+				continue;
+			}
+
+			if (ltrim($snapshot->getFilePath(), '/') !== $currentPath) {
+				$skippedRenamed[] = $currentPath;
+				continue;
+			}
+
+			if (!$this->isCommitHash(trim($snapshot->getCommitHash()))) {
+				continue;
+			}
+
+			// A legacy path-keyed history and a file-id-keyed one can both land on the same
+			// path; the one whose target is newer wins, so a path is never checked out twice.
+			if (isset($chosenIndex[$currentPath]) && $chosenIndex[$currentPath] <= $targetIndex[$key]) {
+				continue;
+			}
+			$targets[$currentPath] = $snapshot;
+			$chosenIndex[$currentPath] = $targetIndex[$key];
+		}
+
+		if ($targets === []) {
+			return [
+				'success' => false,
+				'message' => $skippedRenamed !== []
+					? 'Every file in this folder at that point has been renamed since; roll them back individually from their History.'
+					: 'No file in this folder can be restored to that point.',
+			] + $empty;
+		}
+
+		ksort($targets);
+		$groups = [];
+		foreach ($targets as $path => $snapshot) {
+			$groups[trim($snapshot->getCommitHash())][] = (string)$path;
+		}
+		sort($skippedRenamed);
+
+		return [
+			'success' => true,
+			'message' => '',
+			'groups' => $groups,
+			'targets' => $targets,
+			'skippedRenamed' => $skippedRenamed,
+		];
+	}
+
+	/**
+	 * Whether a repository-relative file path lies inside $directory. Subfolders count,
+	 * except at the repository root ("/"), where only top-level files do - so a single
+	 * folder action can never sweep up the user's entire GitCloud history at once.
+	 */
+	private function isUnderDirectory(string $filePath, string $directory): bool {
+		$filePath = ltrim($filePath, '/');
+		$trimmed = trim($directory, '/');
+		if ($trimmed === '') {
+			return !str_contains($filePath, '/');
+		}
+
+		return str_starts_with($filePath, $trimmed . '/');
+	}
+
+	private function directoryLabel(string $directory): string {
+		$trimmed = trim($directory, '/');
+
+		return $trimmed === '' ? '/' : $trimmed . '/';
+	}
+
+	/**
 	 * Builds a unified diff for one of a file's snapshots, read-only.
 	 *
 	 * With DIFF_AGAINST_PARENT it shows what that snapshot changed: the file's content at
@@ -1141,10 +1444,13 @@ class VcsService {
 	 * files differ" line, and the MAX_DIFF_LENGTH cap, cut at a line boundary.
 	 *
 	 * @param bool $alreadyTruncated Whether the caller already had to cut its input short.
+	 * @param bool $multiFile Whether $diff spans several files. A binary file then stays in
+	 *                        it as git's own "Binary files differ" line instead of blanking
+	 *                        the whole diff, which would hide every text file's changes too.
 	 * @return array{success: bool, message: string, diff: string, binary: bool, truncated: bool}
 	 */
-	private function buildDiffResult(string $diff, bool $alreadyTruncated = false): array {
-		$binary = preg_match('/^Binary files .* differ$/m', $diff) === 1;
+	private function buildDiffResult(string $diff, bool $alreadyTruncated = false, bool $multiFile = false): array {
+		$binary = !$multiFile && preg_match('/^Binary files .* differ$/m', $diff) === 1;
 		$truncated = $alreadyTruncated;
 		if (strlen($diff) > self::MAX_DIFF_LENGTH) {
 			$cut = substr($diff, 0, self::MAX_DIFF_LENGTH);
@@ -1524,20 +1830,10 @@ class VcsService {
 	 * @return array{success: bool, message: string}
 	 */
 	public function untrackDirectory(string $userId, string $directoryPath): array {
-		$isRoot = $directoryPath === '/';
-		$prefix = $isRoot ? '' : rtrim($directoryPath, '/') . '/';
-
 		$filesToUntrack = [];
 		foreach ($this->getCommittedDirectories($userId) as $directory) {
-			if ($isRoot) {
-				if ($directory['path'] === '/') {
-					$filesToUntrack = $directory['files'];
-				}
-				continue;
-			}
-
 			foreach ($directory['files'] as $filePath) {
-				if (str_starts_with($filePath, $prefix)) {
+				if ($this->isUnderDirectory($filePath, $directoryPath)) {
 					$filesToUntrack[] = $filePath;
 				}
 			}
