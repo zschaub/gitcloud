@@ -54,7 +54,7 @@ The full PHPUnit suite, **246 tests, 687 assertions** (up from 226/587), passes 
 
 ### Manual verification
 
-- Not driven by the assistant (per AGENTS.md). **For the user to confirm**, in light and dark theme:
+- Not driven by the assistant (per AGENTS.md). **The user checked it by hand on 2026-11-30 and reported that everything works.** The checklist covered, in light and dark theme:
   - **Roll back this folder…** opens the drawer, and the timeline includes snapshots from subfolders, with the right file name on each entry.
   - The confirmation's diff shows a heading per file, and a renamed file is listed as skipped.
   - Confirming restores the files, leaves files added later alone, brings back a deleted file, and the dashboard refreshes.
@@ -107,7 +107,7 @@ The full PHPUnit suite, **226 tests, 587 assertions** (up from 206/519), passes 
 
 ### Manual verification
 
-- Not driven by the assistant (per AGENTS.md). **For the user to confirm**, in both the dashboard's commit dialog and the Files-app "Add to GitCloud" dialog, in light and dark theme:
+- Not driven by the assistant (per AGENTS.md). **The user checked it by hand on 2026-11-30 and reported that everything works.** The checklist covered, in both the dashboard's commit dialog and the Files-app "Add to GitCloud" dialog, in light and dark theme:
   - **Show changes** appears for an edited text file and for a new (Uncommitted) file, and the diff is correct and coloured. The new file's diff should read as all added.
   - No **Show changes** for an image, for an unchanged file, or for a folder.
   - Long lines scroll inside the dialog rather than widening it.
@@ -148,7 +148,7 @@ The full PHPUnit suite, **206 tests, 519 assertions** (up from 184/446), passes 
 
 ### Manual verification
 
-- Not driven by the assistant (per AGENTS.md). **For the user to confirm:**
+- Not driven by the assistant (per AGENTS.md). **The user checked it by hand on 2026-11-30 and reported that everything works.** The checklist covered:
   - **Show changes** expands a correctly coloured diff in both light and dark theme.
   - A binary file (e.g. an image) has no **Show changes** button, and its rollback dialog shows no diff section.
   - A file's first snapshot shows all lines added.
