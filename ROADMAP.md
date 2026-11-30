@@ -78,5 +78,30 @@ All nine of the 2026-09-13 code review's known bugs, all eleven of the 2026-09-1
 - ✅ ~~**Diff/preview view**~~ — done across 0.3.1 and 0.3.2. The rollback confirm dialog shows the diff from the file on disk to the target snapshot (0.3.1), and the commit dialog has a per-file **Show changes** toggle with the diff from the last commit to the file on disk, a never-committed file reading as all added (0.3.2). Folders get no preview yet: a Files-app commit of a single folder shows none. Add one by expanding the folder server-side if it turns out to be missed.
 - ✅ ~~**Ignore patterns**~~ — done in 0.3.4. (This item used to say every change in a tracked folder is auto-committed. That was never true: GitCloud only auto-commits deletes, renames and trash restores of files it already tracks. The real noise was every file in a tracked folder showing up as **Uncommitted**, lock and temp files included, and being swept into a folder commit.) An admin list in **Settings > Administration > GitCloud**, pre-filled with defaults for Office/LibreOffice lock files, `*.tmp`, `*.part`, `*.swp`, `.DS_Store`, `Thumbs.db` and `desktop.ini`, is combined with each user's own list in **Settings > Personal > GitCloud**. Matching files are left out of the Uncommitted list and skipped when a folder is committed. A file the user selects explicitly is still committed (like `git add -f`), and a file GitCloud already tracks keeps being tracked (like `.gitignore`). The syntax is a simplified gitignore. Negation (`!pattern`) and `**` aren't supported.
 - **Snapshot pruning/retention controls** — Personal Settings currently only offers a full history wipe; a middle ground (e.g. "prune snapshots older than X" or "keep the last N per file") would help reclaim space without losing everything.
+- **Named snapshots / tags** — label a snapshot ("v1 final") and show the label in the History drawer and the folder rollback timeline. Backed by a `git tag` plus a `label` column on `gitcloud_snapshots`. Folders linked to Forgejo (Phase 5) push their tags too.
+- **Files sidebar History tab** — see a file's GitCloud history, and roll it back, from the Files app's own sidebar instead of the dashboard, reusing `RollbackPanel`/`SnapshotDiff`. The `@nextcloud/files` v4 sidebar-tab API must be checked on Nextcloud 33, 34 and 35 first.
+- **Activity entries and zip export** — `OCP\Activity` events for commits, rollbacks and auto-commits, so they show in Nextcloud's Activity stream. Also "download this folder as it was at snapshot X", built on `git archive` and streamed like the history backup.
+- **`occ` commands** — `gitcloud:status <user>` and `gitcloud:repair` (re-sync snapshot rows with git), later `gitcloud:prune` (with retention controls) and Forgejo push/pull (with Phase 5).
 
 *This phase is tentative — we will refine the feature list based on what users actually need.*
+
+## 🔭 Phase 5: Forgejo Two-Way Sync (Planned)
+
+**Goal:** link a tracked folder to a repository on a Forgejo instance, and push to or pull from it by hand.
+
+**This changes one of GitCloud's core principles.** GitCloud has been local-only by design, with no remotes and no push/pull. Sync will be **opt-in, off by default and admin-gated**, and the "no remote connections" wording in README and AGENTS.md will change when it ships. Nothing here is built yet. The task cards are on the Phase 5 kanban, and the full design is in the "GitCloud Forgejo Sync Design" note.
+
+Decisions so far:
+- **Two-way, manual:** "Push now" and "Pull now" buttons. No automatic or scheduled sync for now.
+- **Auth:** an admin allow-lists the Forgejo instance URL(s), and each user stores a personal access token, encrypted. The token is never written to the git config or a remote URL.
+- **One repository per linked folder,** so the history in Forgejo is identical to GitCloud's. Linked Git directories live outside the user's files, like the home repository does.
+- **Conflicts keep both copies:** if a file changed on both sides, the local version stays and the Forgejo version is saved beside it as `name (Forgejo conflict).ext`. A file deleted in Forgejo is deleted locally only if it hasn't changed locally.
+
+Planned steps:
+- **F0: a repository per linked folder.** `VcsService` needs a "which repository owns this path" layer instead of assuming one repository per user. This is the biggest change, and it is also the groundwork for group-folder support in Phase 4.
+- **F1: settings and auth.** The admin allow-list, the per-user token with a "Test connection" button, and real commit identities when sync is on.
+- **F2: link a folder.** Create a new Forgejo repository, private by default, or link an existing one.
+- **F3: push.**
+- **F4: pull,** with keep-both conflict handling.
+
+**First risk to check:** the bundled static `git` build is scoped to the commands GitCloud needs today and probably can't talk HTTPS. That needs either a new static build or a clear "use system git for Forgejo sync" message.
