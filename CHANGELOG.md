@@ -5,6 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-11-30
+
+### Added
+
+- **Ignore patterns** (`#GC-Phase4-8`). Every file on disk in a tracked folder showed up on the dashboard as **Uncommitted**, including Office lock files (`~$report.docx`), LibreOffice locks (`.~lock.report.odt#`), `*.tmp` and `.DS_Store`. Committing the folder swept them in too. (The roadmap described this item as "every change in a tracked folder is auto-committed". That was wrong: GitCloud has no write or create listener and only auto-commits deletes, renames and trash restores of files it already tracks. The roadmap and kanban wording are corrected.)
+  - **Two lists, combined.** Admins set one in **Settings > Administration > GitCloud**, under a new "Ignore patterns" heading. Until an admin first saves it, it falls back to built-in defaults: `~$*`, `.~lock.*#`, `*.tmp`, `*.part`, `*.swp`, `.DS_Store`, `Thumbs.db`, `desktop.ini`. Saving an empty list turns the defaults off. Each user adds their own in **Settings > Personal > GitCloud**, which also shows the admin patterns read-only. These are GitCloud's first per-user settings (`OCP\Config\IUserConfig`). Both lists are stored with `getValueArray`/`setValueArray` under the key `ignore_patterns`, and the admin key is delegable through `Admin::getAuthorizedAppConfig()`.
+  - **What they filter.** Only what GitCloud picks up on its own: a matching file is left out of Directory Detail's Uncommitted list, and out of the "N uncommitted" pills, and is skipped when a folder is committed. A matching folder is skipped whole. A file or folder the user selects explicitly is always committed, like `git add -f`. A file that already has GitCloud history keeps being tracked, like `.gitignore`, including inside a folder commit and inside an ignored folder. Its dashboard row, History and delete/rename/restore auto-commits are untouched. A folder commit where every file was ignored now gets "Every file in the selection matches an ignore pattern." instead of "No valid files were provided."
+  - **Syntax: a simplified gitignore**, in a new static `Service\IgnorePatterns` helper (`normalize()`, `validate()`, `matches()`), following `WorkingTree::contains()`'s convention so test mocks never hide it.
+    - One pattern per line. Blank lines and `#` comments are dropped, whitespace is trimmed, and duplicates are removed.
+    - A pattern without a `/` matches a name at any depth. A pattern with one is anchored at the top of the user's files, and `*` never crosses a `/` (`fnmatch(..., FNM_PATHNAME)`).
+    - A trailing `/` makes a folder pattern, and everything under a matching folder counts as matched.
+    - `\[` escapes a literal bracket.
+    - At most 200 patterns of 255 characters each.
+    - Negation (`!pattern`) and `**` aren't supported.
+  - Backend: `POST /apps/gitcloud/admin/ignore-patterns` (`#[AuthorizedAdminSetting]`) and `POST /apps/gitcloud/personal/ignore-patterns` (`#[NoAdminRequired]`), each taking `patterns: list<string>`. They normalize, validate (a 400 naming the limit) and return the list as saved. They are separate from `/admin/settings`, so that endpoint is unchanged. `ApiController` loads the combined list once per request and gains `IUserConfig` as a constructor argument. `ApiTest` now builds the controller through a `makeController()` helper instead of 74 direct constructor calls.
+
+Covered by 23 new tests. Eleven are a new pure `IgnorePatternsTest`:
+- name patterns at any depth;
+- anchored patterns, with `*` not crossing `/`;
+- folder patterns and files under them;
+- normalization;
+- an escaped bracket;
+- the lock-file defaults;
+- the limits;
+- the admin list falling back to the defaults only when it was never saved, and staying empty when saved empty;
+- the per-user key.
+
+Twelve are `ApiTest` cases:
+- ignored files left out of Uncommitted;
+- lock files surfacing again when the admin list is saved empty;
+- a folder commit skipping an admin-listed file and a user-listed folder together;
+- an explicitly selected lock file still committed;
+- already tracked matching files, including one inside an ignored folder, kept in a folder commit while their untracked siblings are skipped;
+- the new all-ignored message;
+- both save endpoints: normalization, an empty list, too many patterns, a pattern too long, and no user logged in.
+
+The full PHPUnit suite, **269 tests, 751 assertions** (up from 246/687), passes on **all three** servers as `www-data` (`master-stable33-1`, `master-stable34-1`, `master-stable35-1`), each md5-checked against the host first. `composer lint`, `composer cs:check`, `npm run lint`, `npm run typecheck`, `npm run stylelint` and a clean `vite build` all pass, with only the pre-existing `v-html` warnings. `composer openapi` was re-run for the two new routes, a purely additive diff.
+
+### Manual verification
+
+- Not driven by the assistant (per AGENTS.md). **The user checked it by hand on 2026-11-30 and reported that everything works.** The checklist covered, in light and dark theme:
+  - A lock file (e.g. `~$test.docx`) in a tracked folder no longer shows as Uncommitted.
+  - Committing that folder leaves it out.
+  - Right-click → **Add to GitCloud** on the lock file itself still commits it.
+  - Both settings pages save their lists and show them again after a reload. The personal page lists the admin patterns.
+
 ## [0.3.3] - 2026-11-23
 
 ### Added

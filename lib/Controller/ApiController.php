@@ -10,6 +10,7 @@ use OCA\GitCloud\Exception\FileTooLargeException;
 use OCA\GitCloud\Exception\NotInWorkingTreeException;
 use OCA\GitCloud\Exception\NotLocalStorageException;
 use OCA\GitCloud\Service\GitStaticBinaryService;
+use OCA\GitCloud\Service\IgnorePatterns;
 use OCA\GitCloud\Service\VcsService;
 use OCA\GitCloud\Service\WorkingTree;
 use OCA\GitCloud\Settings\Admin;
@@ -20,6 +21,7 @@ use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\DataResponse;
 use OCP\AppFramework\Http\StreamResponse;
 use OCP\AppFramework\OCSController;
+use OCP\Config\IUserConfig;
 use OCP\Files\Folder;
 use OCP\Files\IRootFolder;
 use OCP\Files\Node;
@@ -40,6 +42,11 @@ class ApiController extends OCSController {
 	 */
 	public const MAX_WORKING_TREE_PREVIEW_FILES = 50;
 
+	/** @var list<string> */
+	private array $ignorePatterns = [];
+
+	private ?string $ignorePatternsUserId = null;
+
 	public function __construct(
 		string $appName,
 		IRequest $request,
@@ -48,6 +55,7 @@ class ApiController extends OCSController {
 		private VcsService $vcsService,
 		private IAppConfig $appConfig,
 		private GitStaticBinaryService $gitStaticBinaryService,
+		private IUserConfig $userConfig,
 	) {
 		parent::__construct($appName, $request);
 	}
@@ -107,6 +115,14 @@ class ApiController extends OCSController {
 		$enforcementMode = $this->appConfig->getValueString(Application::APP_ID, 'enforcement_mode', 'block');
 		$maxFileSizeBytes = $maxFileSizeMb * 1024 * 1024;
 
+		// Ignore patterns only filter what a *folder* sweeps in: the node the user
+		// selected is always committed (like `git add -f`), and a file that already
+		// has GitCloud history keeps being tracked (like .gitignore).
+		$userId = $this->userSession->getUser()->getUID();
+		$ignorePatterns = $this->effectiveIgnorePatterns($userId);
+		$trackedPaths = $ignorePatterns === [] ? [] : $this->vcsService->getLatestStatusByFilePath($userId);
+		$ignoredCount = 0;
+
 		$relativePaths = [];
 		$warnings = [];
 		foreach ($files as $filePath) {
@@ -135,7 +151,7 @@ class ApiController extends OCSController {
 			try {
 				array_push(
 					$relativePaths,
-					...$this->collectRelativeFilePaths($node, $userFolder, $maxFileSizeBytes, $enforcementMode, $warnings),
+					...$this->collectRelativeFilePaths($node, $userFolder, $maxFileSizeBytes, $enforcementMode, $warnings, $ignorePatterns, $trackedPaths, $ignoredCount),
 				);
 			} catch (NotLocalStorageException $e) {
 				return new DataResponse(
@@ -171,7 +187,9 @@ class ApiController extends OCSController {
 			return new DataResponse(
 				[
 					'status' => 'error',
-					'message' => 'No valid files were provided.',
+					'message' => $ignoredCount > 0
+						? 'Every file in the selection matches an ignore pattern.'
+						: 'No valid files were provided.',
 				],
 				Http::STATUS_BAD_REQUEST,
 			);
@@ -192,7 +210,7 @@ class ApiController extends OCSController {
 			$repositoryPath,
 			$relativePaths,
 			$message,
-			$this->userSession->getUser()->getUID(),
+			$userId,
 		);
 
 		$responseData = [
@@ -246,6 +264,73 @@ class ApiController extends OCSController {
 			[
 				'status' => 'success',
 				'message' => 'Settings saved.',
+			],
+			Http::STATUS_OK,
+		);
+	}
+
+	/**
+	 * Saves the admin ignore-pattern list, which applies to every user on top of their
+	 * own list. Saving an empty list turns the built-in defaults off.
+	 *
+	 * @param list<string> $patterns One pattern per entry; blank entries and `#` comments are dropped.
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, message: string, patterns: list<string>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{status: string, message: string}, array{}>
+	 *
+	 * 200: Patterns saved; the normalized list is returned.
+	 * 400: Too many patterns, or a pattern is too long.
+	 */
+	#[AuthorizedAdminSetting(settings: Admin::class)]
+	#[ApiRoute(verb: 'POST', url: '/admin/ignore-patterns')]
+	public function saveAdminIgnorePatterns(array $patterns = []): DataResponse {
+		$normalized = IgnorePatterns::normalize($patterns);
+		$error = IgnorePatterns::validate($normalized);
+		if ($error !== null) {
+			return new DataResponse(['status' => 'error', 'message' => $error], Http::STATUS_BAD_REQUEST);
+		}
+
+		$this->appConfig->setValueArray(Application::APP_ID, IgnorePatterns::CONFIG_KEY, $normalized);
+
+		return new DataResponse(
+			[
+				'status' => 'success',
+				'message' => 'Ignore patterns saved.',
+				'patterns' => $normalized,
+			],
+			Http::STATUS_OK,
+		);
+	}
+
+	/**
+	 * Saves the current user's own ignore-pattern list, applied on top of the admin list.
+	 *
+	 * @param list<string> $patterns One pattern per entry; blank entries and `#` comments are dropped.
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, message: string, patterns: list<string>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 *
+	 * 200: Patterns saved; the normalized list is returned.
+	 * 400: Too many patterns, or a pattern is too long.
+	 * 401: No user is logged in.
+	 */
+	#[NoAdminRequired]
+	#[ApiRoute(verb: 'POST', url: '/personal/ignore-patterns')]
+	public function savePersonalIgnorePatterns(array $patterns = []): DataResponse {
+		$userId = $this->getUserIdOrErrorResponse();
+		if ($userId instanceof DataResponse) {
+			return $userId;
+		}
+
+		$normalized = IgnorePatterns::normalize($patterns);
+		$error = IgnorePatterns::validate($normalized);
+		if ($error !== null) {
+			return new DataResponse(['status' => 'error', 'message' => $error], Http::STATUS_BAD_REQUEST);
+		}
+
+		$this->userConfig->setValueArray($userId, Application::APP_ID, IgnorePatterns::CONFIG_KEY, $normalized);
+
+		return new DataResponse(
+			[
+				'status' => 'success',
+				'message' => 'Ignore patterns saved.',
+				'patterns' => $normalized,
 			],
 			Http::STATUS_OK,
 		);
@@ -493,6 +578,7 @@ class ApiController extends OCSController {
 
 		$userId = $this->userSession->getUser()->getUID();
 		$latestStatuses = $this->vcsService->getLatestStatusByFilePath($userId);
+		$ignorePatterns = $this->effectiveIgnorePatterns($userId);
 
 		$directoriesWithExistingFiles = [];
 		$allExistingFiles = [];
@@ -513,7 +599,7 @@ class ApiController extends OCSController {
 			// it" would surface every unrelated file at the root.
 			$uncommittedFiles = $directory['path'] === '/'
 				? []
-				: $this->findUncommittedFiles($userFolder, $directory['path'], $directory['files']);
+				: $this->findUncommittedFiles($userFolder, $directory['path'], $directory['files'], $ignorePatterns);
 
 			if ($existingFiles === [] && $uncommittedFiles === [] && $deletedFiles === []) {
 				continue;
@@ -1408,7 +1494,14 @@ class ApiController extends OCSController {
 	 * the existing all-or-nothing NotLocalStorageException behavior); in "warn" mode its
 	 * path is appended to $warnings instead and the file is still committed.
 	 *
+	 * Inside a folder, a child matching an ignore pattern is skipped (and counted in
+	 * $ignoredCount) unless it already has GitCloud history; a matching subfolder is
+	 * skipped whole unless something under it is already tracked. The node passed in
+	 * by the caller - what the user actually selected - is never filtered.
+	 *
 	 * @param string[] $warnings
+	 * @param list<string> $ignorePatterns
+	 * @param array<string, string> $trackedPaths Keyed by path relative to the repository root.
 	 * @return list<array{path: string, fileId: int}>
 	 * @throws FileTooLargeException
 	 * @throws NotLocalStorageException
@@ -1420,6 +1513,9 @@ class ApiController extends OCSController {
 		int $maxFileSizeBytes,
 		string $enforcementMode,
 		array &$warnings,
+		array $ignorePatterns,
+		array $trackedPaths,
+		int &$ignoredCount,
 	): array {
 		if (!$node->getStorage()->isLocal()) {
 			throw new NotLocalStorageException(ltrim($userFolder->getRelativePath($node->getPath()), '/'));
@@ -1450,13 +1546,67 @@ class ApiController extends OCSController {
 
 		$relativePaths = [];
 		foreach ($node->getDirectoryListing() as $child) {
+			if ($ignorePatterns !== [] && $this->isIgnoredUntrackedNode($child, $userFolder, $ignorePatterns, $trackedPaths)) {
+				$ignoredCount++;
+				continue;
+			}
+
 			array_push(
 				$relativePaths,
-				...$this->collectRelativeFilePaths($child, $userFolder, $maxFileSizeBytes, $enforcementMode, $warnings),
+				...$this->collectRelativeFilePaths($child, $userFolder, $maxFileSizeBytes, $enforcementMode, $warnings, $ignorePatterns, $trackedPaths, $ignoredCount),
 			);
 		}
 
 		return $relativePaths;
+	}
+
+	/**
+	 * Whether a folder's child should be left out of a folder commit: it matches an
+	 * ignore pattern and has no GitCloud history (for a folder: nothing under it does).
+	 *
+	 * @param list<string> $ignorePatterns
+	 * @param array<string, string> $trackedPaths
+	 */
+	private function isIgnoredUntrackedNode(Node $child, Folder $userFolder, array $ignorePatterns, array $trackedPaths): bool {
+		$relativePath = ltrim($userFolder->getRelativePath($child->getPath()), '/');
+		$isFolder = $child instanceof Folder;
+		if (!IgnorePatterns::matches($relativePath, $isFolder, $ignorePatterns)) {
+			return false;
+		}
+
+		if (!$isFolder) {
+			return !isset($trackedPaths[$relativePath]);
+		}
+
+		// Recurse into an ignored folder only to reach files already tracked
+		// inside it; each of its other files still matches (via this folder) and
+		// is skipped one by one.
+		$prefix = $relativePath . '/';
+		foreach (array_keys($trackedPaths) as $trackedPath) {
+			if (str_starts_with((string)$trackedPath, $prefix)) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * The admin list (defaults until an admin saves one) combined with the user's
+	 * own list, loaded once per request.
+	 *
+	 * @return list<string>
+	 */
+	private function effectiveIgnorePatterns(string $userId): array {
+		if ($this->ignorePatternsUserId !== $userId) {
+			$this->ignorePatterns = IgnorePatterns::normalize(array_merge(
+				IgnorePatterns::adminPatterns($this->appConfig),
+				IgnorePatterns::userPatterns($this->userConfig, $userId),
+			));
+			$this->ignorePatternsUserId = $userId;
+		}
+
+		return $this->ignorePatterns;
 	}
 
 	/**
@@ -1526,10 +1676,14 @@ class ApiController extends OCSController {
 	 * user manually commits it. Subfolders of $directory are not recursed into —
 	 * each is its own directory entry, grouped the same way committed files are.
 	 *
+	 * A file matching an ignore pattern is left out: it would only be noise (a lock
+	 * file, a swap file, ...) the user never meant to track.
+	 *
 	 * @param string[] $committedFiles
+	 * @param list<string> $ignorePatterns
 	 * @return string[]
 	 */
-	private function findUncommittedFiles(Folder $userFolder, string $directory, array $committedFiles): array {
+	private function findUncommittedFiles(Folder $userFolder, string $directory, array $committedFiles, array $ignorePatterns): array {
 		try {
 			$folderNode = $userFolder->get($directory);
 		} catch (NotFoundException|NotPermittedException) {
@@ -1554,7 +1708,7 @@ class ApiController extends OCSController {
 			}
 
 			$relativePath = ltrim($userFolder->getRelativePath($child->getPath()), '/');
-			if (!isset($committedFileSet[$relativePath])) {
+			if (!isset($committedFileSet[$relativePath]) && !IgnorePatterns::matches($relativePath, false, $ignorePatterns)) {
 				$uncommittedFiles[] = $relativePath;
 			}
 		}

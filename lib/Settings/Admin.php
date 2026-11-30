@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace OCA\GitCloud\Settings;
 
 use OCA\GitCloud\AppInfo\Application;
+use OCA\GitCloud\Service\IgnorePatterns;
 use OCP\AppFramework\Http\TemplateResponse;
 use OCP\AppFramework\Services\IInitialState;
 use OCP\IAppConfig;
@@ -34,6 +35,10 @@ class Admin implements IDelegatedSettings {
 			'git-binary-mode',
 			$this->appConfig->getValueString(Application::APP_ID, 'git_binary_mode', 'auto'),
 		);
+		$this->initialState->provideInitialState(
+			'ignore-patterns',
+			IgnorePatterns::adminPatterns($this->appConfig),
+		);
 
 		Util::addScript(Application::APP_ID, Application::APP_ID . '-settings-admin');
 		Util::addStyle(Application::APP_ID, Application::APP_ID . '-settings-admin');
@@ -55,7 +60,7 @@ class Admin implements IDelegatedSettings {
 
 	public function getAuthorizedAppConfig(): array {
 		return [
-			Application::APP_ID => ['/^max_file_size_mb$/', '/^enforcement_mode$/', '/^git_binary_mode$/'],
+			Application::APP_ID => ['/^max_file_size_mb$/', '/^enforcement_mode$/', '/^git_binary_mode$/', '/^ignore_patterns$/'],
 		];
 	}
 }

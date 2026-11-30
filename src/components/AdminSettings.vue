@@ -5,12 +5,14 @@ import NcCheckboxRadioSwitch from '@nextcloud/vue/components/NcCheckboxRadioSwit
 import NcButton from '@nextcloud/vue/components/NcButton'
 import NcNoteCard from '@nextcloud/vue/components/NcNoteCard'
 import NcDialog from '@nextcloud/vue/components/NcDialog'
+import NcTextArea from '@nextcloud/vue/components/NcTextArea'
 import { computed, onMounted, ref } from 'vue'
 import axios from '@nextcloud/axios'
 import { generateOcsUrl } from '@nextcloud/router'
 import { loadState } from '@nextcloud/initial-state'
 import { extractErrorMessage } from '../utils/ocs'
 import { useConfirmButtons } from '../composables/useConfirmButtons'
+import { patternsToText, textToPatterns } from '../utils/ignorePatterns'
 
 const maxFileSizeMb = ref<number>(loadState('gitcloud', 'max-file-size-mb', 100))
 const enforcementMode = ref<string>(loadState('gitcloud', 'enforcement-mode', 'block'))
@@ -18,6 +20,10 @@ const gitBinaryMode = ref<string>(loadState('gitcloud', 'git-binary-mode', 'auto
 
 const status = ref<null | 'loading' | 'success' | 'error'>(null)
 const resultMessage = ref('')
+
+const ignorePatternsText = ref(patternsToText(loadState<string[]>('gitcloud', 'ignore-patterns', [])))
+const ignoreStatus = ref<null | 'loading' | 'success' | 'error'>(null)
+const ignoreMessage = ref('')
 
 interface GitBinaryStatus {
 	systemGitAvailable: boolean
@@ -77,6 +83,21 @@ async function save() {
 	} catch (error) {
 		status.value = 'error'
 		resultMessage.value = extractErrorMessage(error, 'Failed to save GitCloud settings.')
+	}
+}
+
+async function saveIgnorePatterns() {
+	ignoreStatus.value = 'loading'
+	try {
+		const response = await axios.post(generateOcsUrl('apps/gitcloud/admin/ignore-patterns'), {
+			patterns: textToPatterns(ignorePatternsText.value),
+		})
+		ignoreStatus.value = 'success'
+		ignoreMessage.value = response.data.ocs.data.message
+		ignorePatternsText.value = patternsToText(response.data.ocs.data.patterns)
+	} catch (error) {
+		ignoreStatus.value = 'error'
+		ignoreMessage.value = extractErrorMessage(error, 'Failed to save ignore patterns.')
 	}
 }
 
@@ -155,6 +176,38 @@ onMounted(loadGitStatus)
 
 		<NcNoteCard v-if="status === 'success'" type="success" :text="resultMessage" />
 		<NcNoteCard v-if="status === 'error'" type="error" :text="resultMessage" />
+
+		<h3 class="admin-settings__subheading">
+			Ignore patterns
+		</h3>
+		<p>
+			Files matching these patterns are left out of the Uncommitted list and skipped
+			when a folder is committed. They apply to every user, on top of each user's own
+			list. A file someone selects explicitly is still committed, and files GitCloud
+			already tracks stay tracked.
+		</p>
+		<p class="admin-settings__hint">
+			One pattern per line; lines starting with # are comments. <code>*.tmp</code>
+			matches a name in any folder, <code>build/*.log</code> matches from the top of
+			the user's files, and a trailing <code>/</code> (<code>node_modules/</code>)
+			matches a folder and everything in it.
+		</p>
+
+		<NcTextArea
+			:model-value="ignorePatternsText"
+			label="Ignore patterns (all users)"
+			:rows="8"
+			resize="vertical"
+			class="admin-settings__patterns"
+			:disabled="ignoreStatus === 'loading'"
+			@update:model-value="ignorePatternsText = String($event)" />
+
+		<NcButton variant="primary" :disabled="ignoreStatus === 'loading'" @click="saveIgnorePatterns">
+			{{ ignoreStatus === "loading" ? "Saving…" : "Save ignore patterns" }}
+		</NcButton>
+
+		<NcNoteCard v-if="ignoreStatus === 'success'" type="success" :text="ignoreMessage" />
+		<NcNoteCard v-if="ignoreStatus === 'error'" type="error" :text="ignoreMessage" />
 
 		<h3 class="admin-settings__subheading">
 			Git binary
@@ -261,6 +314,18 @@ onMounted(loadGitStatus)
 
 .admin-settings__subheading {
     margin-block-start: 24px;
+}
+
+.admin-settings__hint {
+    color: var(--color-text-maxcontrast);
+}
+
+.admin-settings__patterns {
+    margin: 12px 0;
+}
+
+.admin-settings__patterns :deep(textarea) {
+    font-family: var(--font-face-monospace, monospace);
 }
 
 .admin-settings__git-status {

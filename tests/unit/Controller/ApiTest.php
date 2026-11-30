@@ -8,9 +8,11 @@ use OCA\GitCloud\AppInfo\Application;
 use OCA\GitCloud\Controller\ApiController;
 use OCA\GitCloud\Db\Snapshot;
 use OCA\GitCloud\Service\GitStaticBinaryService;
+use OCA\GitCloud\Service\IgnorePatterns;
 use OCA\GitCloud\Service\VcsService;
 use OCP\AppFramework\Http\DataResponse;
 use OCP\AppFramework\Http\StreamResponse;
+use OCP\Config\IUserConfig;
 use OCP\Files\Cache\IUpdater;
 use OCP\Files\Folder;
 use OCP\Files\IRootFolder;
@@ -43,6 +45,32 @@ final class ApiTest extends TestCase {
 	 */
 	private function defaultGitStaticBinaryService(): GitStaticBinaryService {
 		return $this->createMock(GitStaticBinaryService::class);
+	}
+
+	/**
+	 * Builds the controller. $userConfig defaults to a mock with no per-user ignore
+	 * patterns, which (with defaultAppConfig()'s unstubbed getValueArray) means no
+	 * patterns apply unless a test sets them up.
+	 */
+	private function makeController(
+		IRequest $request,
+		IUserSession $userSession,
+		IRootFolder $rootFolder,
+		VcsService $vcsService,
+		IAppConfig $appConfig,
+		GitStaticBinaryService $gitStaticBinaryService,
+		?IUserConfig $userConfig = null,
+	): ApiController {
+		return new ApiController(
+			Application::APP_ID,
+			$request,
+			$userSession,
+			$rootFolder,
+			$vcsService,
+			$appConfig,
+			$gitStaticBinaryService,
+			$userConfig ?? $this->createMock(IUserConfig::class),
+		);
 	}
 
 	public function testCommitChangesSucceedsWithFilesAndMessage(): void {
@@ -95,7 +123,7 @@ final class ApiTest extends TestCase {
 				'message' => 'Successfully staged and committed changes.',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['file1.txt', 'file2.txt'], 'Initial commit');
 
@@ -161,7 +189,7 @@ final class ApiTest extends TestCase {
 				'message' => 'Successfully staged and committed changes.',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['folder'], 'Initial commit');
 
@@ -214,7 +242,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->expects($this->never())->method('commitChanges');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['folder'], 'Initial commit');
 
@@ -262,7 +290,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->expects($this->never())->method('commitChanges');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['Team Folder/report.md'], 'Initial commit');
 
@@ -319,7 +347,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->expects($this->never())->method('commitChanges');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['folder'], 'Initial commit');
 
@@ -334,7 +362,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges();
 
@@ -377,7 +405,7 @@ final class ApiTest extends TestCase {
 				'message' => 'Successfully staged and committed changes.',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['file1.txt'], '0');
 
@@ -394,7 +422,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['file1.txt'], 'Initial commit');
 
@@ -438,7 +466,7 @@ final class ApiTest extends TestCase {
 			->with('testuser', 'file1.txt')
 			->willReturn([$snapshot]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshots('file1.txt');
 
@@ -463,7 +491,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshots();
 
@@ -481,7 +509,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshots('file1.txt');
 
@@ -518,7 +546,7 @@ final class ApiTest extends TestCase {
 			->with('testuser', 'deleted.txt')
 			->willReturn([$snapshot]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshots('deleted.txt');
 
@@ -546,7 +574,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->method('getSnapshotsForFile')->with('testuser', 'nonexistent.txt')->willReturn([]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshots('nonexistent.txt');
 
@@ -594,7 +622,7 @@ final class ApiTest extends TestCase {
 				'message' => 'Successfully rolled back file1.txt to the selected snapshot.',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->rollbackSnapshot('file1.txt', 1);
 
@@ -640,7 +668,7 @@ final class ApiTest extends TestCase {
 				'message' => 'File is already at the selected snapshot.',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->rollbackSnapshot('file1.txt', 1);
 
@@ -681,7 +709,7 @@ final class ApiTest extends TestCase {
 				'message' => 'Successfully rolled back deleted.txt to the selected snapshot.',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->rollbackSnapshot('deleted.txt', 1);
 
@@ -695,7 +723,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->rollbackSnapshot();
 
@@ -713,7 +741,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->rollbackSnapshot('file1.txt', 1);
 
@@ -755,7 +783,7 @@ final class ApiTest extends TestCase {
 			->with('/data/testuser/files', ['readme.txt', 'folder/a.txt'])
 			->willReturn(['readme.txt' => 'Unchanged', 'folder/a.txt' => 'Modified']);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getDirectories();
 
@@ -803,7 +831,7 @@ final class ApiTest extends TestCase {
 			->with('/data/testuser/files', ['readme.txt'])
 			->willReturn(['readme.txt' => 'Unchanged']);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getDirectories();
 
@@ -855,7 +883,7 @@ final class ApiTest extends TestCase {
 			->with('/data/testuser/files', [])
 			->willReturn([]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getDirectories();
 
@@ -924,7 +952,7 @@ final class ApiTest extends TestCase {
 			->with('/data/testuser/files', ['folder/a.txt'])
 			->willReturn(['folder/a.txt' => 'Unchanged']);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getDirectories();
 
@@ -1000,7 +1028,7 @@ final class ApiTest extends TestCase {
 			->with('/data/testuser/files', ['folder/a.txt'])
 			->willReturn(['folder/a.txt' => 'Unchanged']);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getDirectories();
 
@@ -1050,7 +1078,7 @@ final class ApiTest extends TestCase {
 			->with('/data/testuser/files', ['readme.txt'])
 			->willReturn(['readme.txt' => 'Unchanged']);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getDirectories();
 
@@ -1074,7 +1102,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getDirectories();
 
@@ -1124,7 +1152,7 @@ final class ApiTest extends TestCase {
 				'gitStatus' => 'Clean',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getStatus();
 
@@ -1176,7 +1204,7 @@ final class ApiTest extends TestCase {
 				'gitStatus' => 'Clean',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getStatus();
 
@@ -1219,7 +1247,7 @@ final class ApiTest extends TestCase {
 				'gitStatus' => 'Uninitialized',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getStatus();
 
@@ -1271,7 +1299,7 @@ final class ApiTest extends TestCase {
 				'gitStatus' => 'Modified',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getStatus('folder');
 
@@ -1321,7 +1349,7 @@ final class ApiTest extends TestCase {
 				'gitStatus' => 'Clean',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getStatus('folder');
 
@@ -1338,7 +1366,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getStatus();
 
@@ -1381,7 +1409,7 @@ final class ApiTest extends TestCase {
 		$appConfig->method('getValueInt')->willReturn(100);
 		$appConfig->method('getValueString')->willReturn('block');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['big.txt'], 'Initial commit');
 
@@ -1425,7 +1453,7 @@ final class ApiTest extends TestCase {
 		$appConfig->method('getValueInt')->willReturn(100);
 		$appConfig->method('getValueString')->willReturn('warn');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['big.txt'], 'Initial commit');
 
@@ -1476,7 +1504,7 @@ final class ApiTest extends TestCase {
 		$appConfig->method('getValueInt')->willReturn(100);
 		$appConfig->method('getValueString')->willReturn('warn');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['big.txt'], 'Initial commit', confirmed: true);
 
@@ -1519,7 +1547,7 @@ final class ApiTest extends TestCase {
 		$appConfig->method('getValueInt')->willReturn(100);
 		$appConfig->method('getValueString')->willReturn('block');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['big.txt'], 'Initial commit', confirmed: true);
 
@@ -1564,7 +1592,7 @@ final class ApiTest extends TestCase {
 				'message' => 'Successfully staged and committed changes.',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['file1.txt'], 'Initial commit');
 
@@ -1592,7 +1620,7 @@ final class ApiTest extends TestCase {
 				return true;
 			});
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
 
 		$response = $controller->saveAdminSettings(50, 'warn', 'static');
 
@@ -1611,7 +1639,7 @@ final class ApiTest extends TestCase {
 		$appConfig->expects($this->never())->method('setValueInt');
 		$appConfig->expects($this->never())->method('setValueString');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
 
 		$response = $controller->saveAdminSettings(50, 'foo');
 
@@ -1630,7 +1658,7 @@ final class ApiTest extends TestCase {
 		$appConfig->expects($this->never())->method('setValueInt');
 		$appConfig->expects($this->never())->method('setValueString');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
 
 		$response = $controller->saveAdminSettings(50, 'block', 'bogus');
 
@@ -1649,7 +1677,7 @@ final class ApiTest extends TestCase {
 		$appConfig->expects($this->never())->method('setValueInt');
 		$appConfig->expects($this->never())->method('setValueString');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $appConfig, $this->defaultGitStaticBinaryService());
 
 		$response = $controller->saveAdminSettings(0, 'block');
 
@@ -1679,7 +1707,7 @@ final class ApiTest extends TestCase {
 			'updateAvailable' => false,
 		]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $gitStaticBinaryService);
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $gitStaticBinaryService);
 
 		$response = $controller->getGitBinaryStatus();
 		$data = $response->getData();
@@ -1717,7 +1745,7 @@ final class ApiTest extends TestCase {
 			'updateAvailable' => true,
 		]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $gitStaticBinaryService);
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $gitStaticBinaryService);
 
 		$response = $controller->getGitBinaryStatus();
 		$data = $response->getData();
@@ -1740,7 +1768,7 @@ final class ApiTest extends TestCase {
 			'message' => 'Downloaded static git v2.55.0-1 for amd64.',
 		]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $gitStaticBinaryService);
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $gitStaticBinaryService);
 
 		$response = $controller->downloadStaticGit();
 
@@ -1761,7 +1789,7 @@ final class ApiTest extends TestCase {
 			'message' => 'Checksum verification failed.',
 		]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $gitStaticBinaryService);
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $gitStaticBinaryService);
 
 		$response = $controller->downloadStaticGit();
 
@@ -1799,7 +1827,7 @@ final class ApiTest extends TestCase {
 				'message' => 'All commit history has been permanently deleted.',
 			]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->deleteHistory();
 
@@ -1816,7 +1844,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->deleteHistory();
 
@@ -1854,7 +1882,7 @@ final class ApiTest extends TestCase {
 			->with('/data/testuser/files', 'testuser')
 			->willReturn(['success' => true, 'path' => $backupPath]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->downloadHistoryBackup();
 
@@ -1891,7 +1919,7 @@ final class ApiTest extends TestCase {
 			'message' => 'No commit history has been created yet.',
 		]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->downloadHistoryBackup();
 
@@ -1910,7 +1938,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->downloadHistoryBackup();
 
@@ -1940,7 +1968,7 @@ final class ApiTest extends TestCase {
 			->with('testuser', 'folder/a.txt')
 			->willReturn(['success' => true, 'message' => 'Stopped tracking folder/a.txt.']);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->untrackFile('folder/a.txt');
 
@@ -1956,7 +1984,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->expects($this->never())->method('untrackFile');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->untrackFile('');
 
@@ -1975,7 +2003,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->expects($this->never())->method('untrackFile');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->untrackFile('folder/a.txt');
 
@@ -2001,7 +2029,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->method('untrackFile')->willReturn(['success' => false, 'message' => 'not tracked.']);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->untrackFile('untracked.txt');
 
@@ -2030,7 +2058,7 @@ final class ApiTest extends TestCase {
 			->with('testuser', 'docs')
 			->willReturn(['success' => true, 'message' => 'Stopped tracking 2 file(s) in docs.']);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->untrackDirectory('docs');
 
@@ -2046,7 +2074,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->expects($this->never())->method('untrackDirectory');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->untrackDirectory('');
 
@@ -2065,7 +2093,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->expects($this->never())->method('untrackDirectory');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->untrackDirectory('docs');
 
@@ -2091,7 +2119,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->expects($this->never())->method('commitChanges');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['file1.txt'], str_repeat('x', VcsService::MAX_COMMIT_MESSAGE_LENGTH + 1));
 
@@ -2129,7 +2157,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->expects($this->never())->method('commitChanges');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->commitChanges(['../../../etc/passwd'], 'Traversal attempt');
 
@@ -2155,7 +2183,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->expects($this->never())->method('getSnapshotsForFile');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshots('../../../etc/passwd');
 
@@ -2188,7 +2216,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->expects($this->never())->method('rollbackToSnapshot');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->rollbackSnapshot('../../../etc/passwd', 1);
 
@@ -2222,7 +2250,7 @@ final class ApiTest extends TestCase {
 			->with('/data/testuser/files', 'notes/file1.txt', 7, VcsService::DIFF_AGAINST_CURRENT, 'testuser')
 			->willReturn(['success' => true, 'message' => '', 'diff' => "@@ -1 +1 @@\n-new\n+old", 'binary' => false, 'truncated' => false]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshotDiff('notes/file1.txt', 7, VcsService::DIFF_AGAINST_CURRENT);
 
@@ -2258,7 +2286,7 @@ final class ApiTest extends TestCase {
 			->with('/data/testuser/files', 'deleted.txt', 3, VcsService::DIFF_AGAINST_PARENT, 'testuser')
 			->willReturn(['success' => true, 'message' => 'No changes.', 'diff' => '', 'binary' => false, 'truncated' => false]);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshotDiff('deleted.txt', 3);
 
@@ -2273,7 +2301,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->expects($this->never())->method('getSnapshotDiff');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$this->assertEquals(400, $controller->getSnapshotDiff('', 1)->getStatus());
 		$this->assertEquals(400, $controller->getSnapshotDiff('file1.txt', 0)->getStatus());
@@ -2289,7 +2317,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->expects($this->never())->method('getSnapshotDiff');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$this->assertEquals(401, $controller->getSnapshotDiff('file1.txt', 1)->getStatus());
 	}
@@ -2313,7 +2341,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->method('getSnapshotDiff')->willReturn(['success' => false, 'message' => 'Snapshot not found.']);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshotDiff('file1.txt', 99);
 
@@ -2340,7 +2368,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 		$vcsService->expects($this->never())->method('getSnapshotDiff');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshotDiff('../../../etc/passwd', 1);
 
@@ -2382,7 +2410,7 @@ final class ApiTest extends TestCase {
 			->with('/data/testuser/files', [$snapshot])
 			->willReturn(true);
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshots('image.png');
 
@@ -2421,7 +2449,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('getSnapshotsForFile')->willReturn([$snapshot]);
 		$vcsService->expects($this->never())->method('isBinaryFile');
 
-		$controller = new ApiController(Application::APP_ID, $request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$response = $controller->getSnapshots('file1.txt');
 
@@ -2458,7 +2486,7 @@ final class ApiTest extends TestCase {
 
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		return new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		return $this->makeController($this->createMock(IRequest::class), $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 	}
 
 	/**
@@ -2509,7 +2537,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->expects($this->never())->method('getWorkingTreeChanges');
 
-		$controller = new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $this->createMock(IUserSession::class), $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($this->createMock(IRequest::class), $this->createMock(IUserSession::class), $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$this->assertEquals(400, $controller->getWorkingTreeChanges([])->getStatus());
 		$tooMany = array_map(static fn (int $i): string => "file$i.txt", range(1, ApiController::MAX_WORKING_TREE_PREVIEW_FILES + 1));
@@ -2522,7 +2550,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->expects($this->never())->method('getWorkingTreeChanges');
 
-		$controller = new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $userSession, $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($this->createMock(IRequest::class), $userSession, $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$this->assertEquals(401, $controller->getWorkingTreeChanges(['file1.txt'])->getStatus());
 	}
@@ -2584,7 +2612,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->expects($this->never())->method('getWorkingTreeDiff');
 
-		$controller = new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $userSession, $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($this->createMock(IRequest::class), $userSession, $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$this->assertEquals(400, $controller->getWorkingTreeDiff('')->getStatus());
 		$this->assertEquals(401, $controller->getWorkingTreeDiff('file1.txt')->getStatus());
@@ -2663,7 +2691,7 @@ final class ApiTest extends TestCase {
 		$vcsService = $this->createMock(VcsService::class);
 		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
 
-		$controller = new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($this->createMock(IRequest::class), $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		return [$controller, $vcsService];
 	}
@@ -2745,7 +2773,7 @@ final class ApiTest extends TestCase {
 		$vcsService->expects($this->never())->method('rollbackDirectory');
 		$vcsService->expects($this->never())->method('getDirectorySnapshots');
 
-		$controller = new ApiController(Application::APP_ID, $this->createMock(IRequest::class), $userSession, $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+		$controller = $this->makeController($this->createMock(IRequest::class), $userSession, $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
 		$this->assertSame(401, $controller->rollbackDirectory('docs', 5)->getStatus());
 		$this->assertSame(401, $controller->getDirectoryRollbackDiff('docs', 5)->getStatus());
@@ -2854,5 +2882,421 @@ final class ApiTest extends TestCase {
 		$this->assertSame(5, $entry['id']);
 		$this->assertSame('docs/a.txt', $entry['filePath']);
 		$this->assertSame('abc1234', $entry['commitHash']);
+	}
+
+	// ---- Ignore patterns (#GC-Phase4-8) ----
+
+	/**
+	 * App config with the default size limit and the given admin ignore list.
+	 *
+	 * @param list<string> $adminPatterns
+	 */
+	private function appConfigWithIgnorePatterns(array $adminPatterns): IAppConfig {
+		$appConfig = $this->createMock(IAppConfig::class);
+		$appConfig->method('getValueInt')->willReturn(100);
+		$appConfig->method('getValueString')->willReturn('block');
+		$appConfig->method('getValueArray')->willReturn($adminPatterns);
+
+		return $appConfig;
+	}
+
+	/**
+	 * @param list<string> $userPatterns
+	 */
+	private function userConfigWithIgnorePatterns(array $userPatterns): IUserConfig {
+		$userConfig = $this->createMock(IUserConfig::class);
+		$userConfig->method('getValueArray')->willReturn($userPatterns);
+
+		return $userConfig;
+	}
+
+	private function loggedInSession(): IUserSession {
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('testuser');
+
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn($user);
+
+		return $userSession;
+	}
+
+	private function localStorage(): IStorage {
+		$storage = $this->createMock(IStorage::class);
+		$storage->method('isLocal')->willReturn(true);
+		$storage->method('getLocalFile')->willReturn('/data/testuser/files');
+
+		return $storage;
+	}
+
+	private function fileNode(IStorage $storage, string $relativePath, int $id = 0): Node {
+		$node = $this->createMock(Node::class);
+		$node->method('getStorage')->willReturn($storage);
+		$node->method('getPath')->willReturn('/testuser/files/' . $relativePath);
+		$node->method('getId')->willReturn($id);
+
+		return $node;
+	}
+
+	/**
+	 * @param list<Node> $children
+	 */
+	private function folderNode(IStorage $storage, string $relativePath, array $children): Folder {
+		$folder = $this->createMock(Folder::class);
+		$folder->method('getStorage')->willReturn($storage);
+		$folder->method('getPath')->willReturn('/testuser/files/' . $relativePath);
+		$folder->method('getDirectoryListing')->willReturn($children);
+
+		return $folder;
+	}
+
+	/**
+	 * A user folder whose getRelativePath() strips the `/testuser/files` prefix the
+	 * way core does, and whose get() resolves from the given map.
+	 *
+	 * @param array<string, Node> $nodes
+	 */
+	private function userFolderResolving(IStorage $storage, array $nodes, array $existing = []): Folder {
+		$userFolder = $this->createMock(Folder::class);
+		$userFolder->method('getStorage')->willReturn($storage);
+		$userFolder->method('getInternalPath')->willReturn('files');
+		$userFolder->method('getRelativePath')->willReturnCallback(
+			static fn (string $path): string => substr($path, strlen('/testuser/files')),
+		);
+		$userFolder->method('get')->willReturnCallback(static function (string $path) use ($nodes): Node {
+			if (!isset($nodes[$path])) {
+				throw new NotFoundException($path);
+			}
+			return $nodes[$path];
+		});
+		$userFolder->method('nodeExists')->willReturnCallback(
+			static fn (string $path): bool => in_array($path, $existing, true),
+		);
+
+		return $userFolder;
+	}
+
+	private function rootFolderFor(Folder $userFolder): IRootFolder {
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$rootFolder->method('getUserFolder')->with('testuser')->willReturn($userFolder);
+
+		return $rootFolder;
+	}
+
+	public function testGetDirectoriesLeavesIgnoredFilesOutOfUncommitted(): void {
+		$storage = $this->localStorage();
+		$folder = $this->folderNode($storage, 'folder', [
+			$this->fileNode($storage, 'folder/a.txt'),
+			$this->fileNode($storage, 'folder/new.txt'),
+			$this->fileNode($storage, 'folder/~$report.docx'),
+			$this->fileNode($storage, 'folder/.~lock.budget.ods#'),
+			$this->fileNode($storage, 'folder/.DS_Store'),
+		]);
+		$userFolder = $this->userFolderResolving($storage, ['folder' => $folder], ['folder/a.txt']);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+		$vcsService->method('getCommittedDirectories')->willReturn([
+			['path' => 'folder', 'files' => ['folder/a.txt']],
+		]);
+		$vcsService->method('getFileStatuses')->willReturn(['folder/a.txt' => 'Unchanged']);
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$this->loggedInSession(),
+			$this->rootFolderFor($userFolder),
+			$vcsService,
+			$this->appConfigWithIgnorePatterns(IgnorePatterns::DEFAULT_PATTERNS),
+			$this->defaultGitStaticBinaryService(),
+		);
+
+		$response = $controller->getDirectories();
+
+		$this->assertEquals([
+			[
+				'path' => 'folder',
+				'files' => [
+					['path' => 'folder/a.txt', 'status' => 'Unchanged'],
+					['path' => 'folder/new.txt', 'status' => 'Uncommitted'],
+				],
+			],
+		], $response->getData()['directories']);
+	}
+
+	public function testGetDirectoriesSurfacesLockFilesWhenAdminSavedAnEmptyList(): void {
+		$storage = $this->localStorage();
+		$folder = $this->folderNode($storage, 'folder', [
+			$this->fileNode($storage, 'folder/a.txt'),
+			$this->fileNode($storage, 'folder/~$report.docx'),
+		]);
+		$userFolder = $this->userFolderResolving($storage, ['folder' => $folder], ['folder/a.txt']);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+		$vcsService->method('getCommittedDirectories')->willReturn([
+			['path' => 'folder', 'files' => ['folder/a.txt']],
+		]);
+		$vcsService->method('getFileStatuses')->willReturn(['folder/a.txt' => 'Unchanged']);
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$this->loggedInSession(),
+			$this->rootFolderFor($userFolder),
+			$vcsService,
+			$this->appConfigWithIgnorePatterns([]),
+			$this->defaultGitStaticBinaryService(),
+		);
+
+		$files = $controller->getDirectories()->getData()['directories'][0]['files'];
+
+		$this->assertContains(['path' => 'folder/~$report.docx', 'status' => 'Uncommitted'], $files);
+	}
+
+	public function testCommitChangesFolderSkipsIgnoredFilesAndFoldersFromAdminAndUserLists(): void {
+		$storage = $this->localStorage();
+		$nodeModules = $this->folderNode($storage, 'folder/node_modules', [
+			$this->fileNode($storage, 'folder/node_modules/x.js', 303),
+		]);
+		$folder = $this->folderNode($storage, 'folder', [
+			$this->fileNode($storage, 'folder/a.txt', 301),
+			$this->fileNode($storage, 'folder/scratch.tmp', 302),
+			$nodeModules,
+		]);
+		$userFolder = $this->userFolderResolving($storage, ['folder' => $folder]);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+		$vcsService->method('getLatestStatusByFilePath')->willReturn([]);
+		$vcsService->expects($this->once())
+			->method('commitChanges')
+			->with('/data/testuser/files', [['path' => 'folder/a.txt', 'fileId' => 301]], 'msg', 'testuser')
+			->willReturn(['success' => true, 'message' => 'ok']);
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$this->loggedInSession(),
+			$this->rootFolderFor($userFolder),
+			$vcsService,
+			$this->appConfigWithIgnorePatterns(['*.tmp']),
+			$this->defaultGitStaticBinaryService(),
+			$this->userConfigWithIgnorePatterns(['node_modules/']),
+		);
+
+		$this->assertEquals('success', $controller->commitChanges(['folder'], 'msg')->getData()['status']);
+	}
+
+	public function testCommitChangesAlwaysCommitsAnExplicitlySelectedIgnoredFile(): void {
+		$storage = $this->localStorage();
+		$lockFile = $this->fileNode($storage, 'folder/~$report.docx', 401);
+		$userFolder = $this->userFolderResolving($storage, ['folder/~$report.docx' => $lockFile]);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+		$vcsService->expects($this->once())
+			->method('commitChanges')
+			->with('/data/testuser/files', [['path' => 'folder/~$report.docx', 'fileId' => 401]], 'msg', 'testuser')
+			->willReturn(['success' => true, 'message' => 'ok']);
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$this->loggedInSession(),
+			$this->rootFolderFor($userFolder),
+			$vcsService,
+			$this->appConfigWithIgnorePatterns(IgnorePatterns::DEFAULT_PATTERNS),
+			$this->defaultGitStaticBinaryService(),
+		);
+
+		$this->assertEquals('success', $controller->commitChanges(['folder/~$report.docx'], 'msg')->getData()['status']);
+	}
+
+	public function testCommitChangesFolderKeepsAlreadyTrackedMatchingFiles(): void {
+		$storage = $this->localStorage();
+		$cache = $this->folderNode($storage, 'folder/cache', [
+			$this->fileNode($storage, 'folder/cache/old.bin', 503),
+			$this->fileNode($storage, 'folder/cache/new.bin', 504),
+		]);
+		$untouchedIgnoredFolder = $this->folderNode($storage, 'folder/build', [
+			$this->fileNode($storage, 'folder/build/out.o', 505),
+		]);
+		$folder = $this->folderNode($storage, 'folder', [
+			$this->fileNode($storage, 'folder/tracked.tmp', 501),
+			$this->fileNode($storage, 'folder/fresh.tmp', 502),
+			$cache,
+			$untouchedIgnoredFolder,
+		]);
+		$userFolder = $this->userFolderResolving($storage, ['folder' => $folder]);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+		$vcsService->method('getLatestStatusByFilePath')->willReturn([
+			'folder/tracked.tmp' => 'committed',
+			'folder/cache/old.bin' => 'committed',
+		]);
+		$vcsService->expects($this->once())
+			->method('commitChanges')
+			->with('/data/testuser/files', [
+				['path' => 'folder/tracked.tmp', 'fileId' => 501],
+				['path' => 'folder/cache/old.bin', 'fileId' => 503],
+			], 'msg', 'testuser')
+			->willReturn(['success' => true, 'message' => 'ok']);
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$this->loggedInSession(),
+			$this->rootFolderFor($userFolder),
+			$vcsService,
+			$this->appConfigWithIgnorePatterns(['*.tmp', 'cache/', 'build/']),
+			$this->defaultGitStaticBinaryService(),
+		);
+
+		$this->assertEquals('success', $controller->commitChanges(['folder'], 'msg')->getData()['status']);
+	}
+
+	public function testCommitChangesFolderWithOnlyIgnoredFilesExplainsWhy(): void {
+		$storage = $this->localStorage();
+		$folder = $this->folderNode($storage, 'folder', [
+			$this->fileNode($storage, 'folder/a.tmp', 601),
+			$this->fileNode($storage, 'folder/.DS_Store', 602),
+		]);
+		$userFolder = $this->userFolderResolving($storage, ['folder' => $folder]);
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+		$vcsService->method('getLatestStatusByFilePath')->willReturn([]);
+		$vcsService->expects($this->never())->method('commitChanges');
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$this->loggedInSession(),
+			$this->rootFolderFor($userFolder),
+			$vcsService,
+			$this->appConfigWithIgnorePatterns(IgnorePatterns::DEFAULT_PATTERNS),
+			$this->defaultGitStaticBinaryService(),
+		);
+
+		$response = $controller->commitChanges(['folder'], 'msg');
+
+		$this->assertEquals(400, $response->getStatus());
+		$this->assertEquals('Every file in the selection matches an ignore pattern.', $response->getData()['message']);
+	}
+
+	public function testSaveAdminIgnorePatternsNormalizesAndPersists(): void {
+		$appConfig = $this->createMock(IAppConfig::class);
+		$appConfig->expects($this->once())
+			->method('setValueArray')
+			->with(Application::APP_ID, 'ignore_patterns', ['*.tmp', 'build/']);
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$this->loggedInSession(),
+			$this->createMock(IRootFolder::class),
+			$this->createMock(VcsService::class),
+			$appConfig,
+			$this->defaultGitStaticBinaryService(),
+		);
+
+		$response = $controller->saveAdminIgnorePatterns([' *.tmp ', '', '# comment', 'build/', '*.tmp']);
+
+		$this->assertEquals(200, $response->getStatus());
+		$this->assertEquals(['*.tmp', 'build/'], $response->getData()['patterns']);
+	}
+
+	public function testSaveAdminIgnorePatternsAcceptsAnEmptyList(): void {
+		$appConfig = $this->createMock(IAppConfig::class);
+		$appConfig->expects($this->once())
+			->method('setValueArray')
+			->with(Application::APP_ID, 'ignore_patterns', []);
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$this->loggedInSession(),
+			$this->createMock(IRootFolder::class),
+			$this->createMock(VcsService::class),
+			$appConfig,
+			$this->defaultGitStaticBinaryService(),
+		);
+
+		$this->assertEquals(200, $controller->saveAdminIgnorePatterns([])->getStatus());
+	}
+
+	public function testSaveAdminIgnorePatternsRejectsTooManyPatterns(): void {
+		$appConfig = $this->createMock(IAppConfig::class);
+		$appConfig->expects($this->never())->method('setValueArray');
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$this->loggedInSession(),
+			$this->createMock(IRootFolder::class),
+			$this->createMock(VcsService::class),
+			$appConfig,
+			$this->defaultGitStaticBinaryService(),
+		);
+
+		$patterns = array_map(static fn (int $i): string => "*.e$i", range(1, 201));
+		$response = $controller->saveAdminIgnorePatterns($patterns);
+
+		$this->assertEquals(400, $response->getStatus());
+		$this->assertStringContainsString('Too many', $response->getData()['message']);
+	}
+
+	public function testSavePersonalIgnorePatternsPersistsForTheCurrentUser(): void {
+		$userConfig = $this->createMock(IUserConfig::class);
+		$userConfig->expects($this->once())
+			->method('setValueArray')
+			->with('testuser', Application::APP_ID, 'ignore_patterns', ['*.bak']);
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$this->loggedInSession(),
+			$this->createMock(IRootFolder::class),
+			$this->createMock(VcsService::class),
+			$this->defaultAppConfig(),
+			$this->defaultGitStaticBinaryService(),
+			$userConfig,
+		);
+
+		$response = $controller->savePersonalIgnorePatterns(['*.bak', '  ']);
+
+		$this->assertEquals(200, $response->getStatus());
+		$this->assertEquals(['*.bak'], $response->getData()['patterns']);
+	}
+
+	public function testSavePersonalIgnorePatternsRejectsAnOverlongPattern(): void {
+		$userConfig = $this->createMock(IUserConfig::class);
+		$userConfig->expects($this->never())->method('setValueArray');
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$this->loggedInSession(),
+			$this->createMock(IRootFolder::class),
+			$this->createMock(VcsService::class),
+			$this->defaultAppConfig(),
+			$this->defaultGitStaticBinaryService(),
+			$userConfig,
+		);
+
+		$response = $controller->savePersonalIgnorePatterns([str_repeat('x', 256)]);
+
+		$this->assertEquals(400, $response->getStatus());
+		$this->assertStringContainsString('too long', $response->getData()['message']);
+	}
+
+	public function testSavePersonalIgnorePatternsFailsWhenNoUserIsLoggedIn(): void {
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn(null);
+
+		$userConfig = $this->createMock(IUserConfig::class);
+		$userConfig->expects($this->never())->method('setValueArray');
+
+		$controller = $this->makeController(
+			$this->createMock(IRequest::class),
+			$userSession,
+			$this->createMock(IRootFolder::class),
+			$this->createMock(VcsService::class),
+			$this->defaultAppConfig(),
+			$this->defaultGitStaticBinaryService(),
+			$userConfig,
+		);
+
+		$this->assertEquals(401, $controller->savePersonalIgnorePatterns(['*.bak'])->getStatus());
 	}
 }
