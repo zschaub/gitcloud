@@ -5,6 +5,57 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-04
+
+### Added
+
+- **Download a folder with its history** (Phase 4 "Download with history"). A tracked folder can be downloaded as a zip that opens as an ordinary Git project: the folder's last committed content plus a `.git` holding only that folder's history, with the folder as the repository root.
+  - **Where:** a **Download with history** button in Directory Detail, next to **Roll back this folder…**, and a **Download with GitCloud history** action in the Files app's right-click menu. The Files action shows only for a single folder on the user's own storage (the same `nc:mount-type` rule as "Add to GitCloud"). If the export fails, it shows the server's message in a small dialog.
+  - **What's in it:** the working tree is the *last committed* content, not the files on disk, so `git status` in the extracted folder is clean and uncommitted edits are not included. The history is on a `main` branch. Every commit keeps its original message, author, committer and both dates. Messages that name paths outside the folder are kept as they are. Commits that didn't change the folder are dropped. A commit where the folder had been deleted is kept with an empty tree. Exporting `/` exports the whole repository.
+  - **No leaks from other folders.** Copying the user's repository would hand out the history of every other folder, so each export builds a new repository:
+    - A temporary repository borrows the user's objects through `objects/info/alternates`.
+    - Every commit from `rev-list --reverse HEAD -- :(literal)<dir>` is replayed with its tree replaced by `<commit>:<dir>/` and its parent by the previous replayed commit. The trailing `/` makes git resolve only a directory, so a file that once had the folder's name never counts.
+    - The rest of the raw commit object is kept byte for byte and written with `git hash-object -t commit -w`. The roadmap planned `commit-tree`, but keeping the original dates that way needs `GIT_AUTHOR_DATE` etc. passed through environment variables, which `ProcessRunner::run()` can't do yet.
+    - `repack -a -d` copies in only the objects the new history reaches, and the alternates file is removed.
+  - **Built-ins only**, since the bundled static git has no `subtree` or `filter-branch`. A test runs the whole export with the real static binary.
+  - **Safety:**
+    - The exported repository has no reflog, which would record the server's user and host name (`update-ref` and `symbolic-ref` both run with `core.logAllRefUpdates=false`), and no `info/refs`/`objects/info/packs` (`repack -n`). A first manual test found a HEAD reflog entry naming the container's host name, written by `symbolic-ref`; the export test now checks that `.git/logs` doesn't exist.
+    - It checks out with `core.symlinks=false`, and the zip step skips symbolic links rather than following them, so nothing outside the export can end up in the archive.
+    - Executable bits are kept in the zip, and the top-level folder entry is `rwxr-xr-x` (libzip's default for it read as world-writable).
+    - **Entry times are in the user's timezone.** A zip entry's time has no timezone, and unzip tools read it as local time. The first manual test, on a UTC server, showed every file 5 hours in the future for a user in New York. Like Nextcloud's own folder downloads (`OC\Streamer`), every entry now carries the export time as wall-clock time in the user's Nextcloud timezone (`OCP\IDateTimeZone::getTimeZone($time, $userId)`, checked on 33, 34 and 35, a new optional `VcsService` constructor argument). libzip converts timestamps with the server's *system* timezone, not PHP's (confirmed with `TZ=Europe/Berlin`/`America/New_York` in the container), so a one-entry probe zip measures that conversion and it is taken back out.
+    - The history split runs under the repository lock, so `deleteHistory()` can't remove the objects mid-export. The checkout and zip run after the lock is released.
+  - **Limits:** 1 GB (`VcsService::MAX_EXPORT_SIZE`, checked against the folder's last committed content before anything is checked out, then against the whole repository before zipping) and 5,000 commits (`MAX_EXPORT_COMMITS`). Each limit has its own clear error. A folder with no history gets "This folder has no GitCloud history."
+  - **Backend:**
+    - `GET /apps/gitcloud/export` (`directory`), backed by `VcsService::exportDirectoryWithHistory()`.
+    - The zip is streamed like the history backup and deleted afterwards. `Content-Disposition` carries an ASCII `filename` plus an RFC 5987 `filename*` for non-ASCII folder names.
+    - The folder is resolved by a new `resolveDirectoryOrErrorResponse()`, split out of the folder-rollback routes' resolver, so the rules can't drift apart: a `..` path, a file, non-local storage, or a path outside the user's working tree each get a 400, and a folder that no longer exists falls back to its path.
+  - **Frontend:** a new `src/utils/download.ts` (`downloadBlob()`, `filenameFromContentDisposition()`) handles OCS file downloads. The personal history backup uses it too, instead of its own copy of the same code.
+- `ProcessRunner::run()` now also returns `stdout` on its own, untrimmed. The combined `output` is right-trimmed and has stderr appended, which would corrupt a raw commit object.
+
+Covered by 13 new tests. Nine are `VcsServiceTest` cases. They run real git against a temporary repository, unzip the result with `ZipArchive`, and check it with git:
+- The export has only the folder's files, `git status` is clean, `fsck --strict` passes, and the log has only the folder's commits. The raw commit object, minus tree and parent, matches the original byte for byte. No blob from another folder is left in the object store, and no alternates file remains.
+- A folder named `a*` exports only itself, not its sibling `ab`.
+- Exporting `/` includes everything.
+- A folder deleted and recreated keeps an empty-tree commit in between.
+- A file that once had the folder's name doesn't count as the folder.
+- No repository, a folder never committed, and a `..` path each get their message.
+- A held repository lock gives `REPOSITORY_BUSY_MESSAGE`. This test waits out the 10-second lock timeout.
+- With the clock at 16:00 UTC and the user in New York, every entry's DOS time and date read 11:00.
+- The whole export works with the bundled static git, in `static` mode. It skips if `bin/<arch>/git` is missing; it ran on all three servers.
+
+Four are `ApiTest` cases: the streamed zip and both filename forms, the root and a missing folder, every rejected path, and no user logged in.
+
+The full PHPUnit suite, **282 tests, 889 assertions** (up from 269/751), passes on **all three** servers as `www-data` (`master-stable33-1`, `master-stable34-1`, `master-stable35-1`), each md5-checked against the host first. `composer lint`, `composer cs:check`, `npm run lint`, `npm run typecheck`, `npm run stylelint` and a clean `vite build` all pass, with only the pre-existing kind of `v-html` warnings. Psalm, run in the stable33 container on this change and on the previous code, reports no new findings apart from the same unused-route-parameter false positive every route method has. `composer openapi` was re-run for the new route, a purely additive diff.
+
+### Manual verification
+
+- Not driven by the assistant (per AGENTS.md). **The user checked it by hand on 2026-12-04 and reported that everything works.** Two early exports turned up the reflog leak and the 5-hour time offset described above, both fixed before this release. The checklist covered, in light and dark theme:
+  - **Download with history** in Directory Detail, and **Download with GitCloud history** on a folder in the Files app, each download `<folder>.zip`.
+  - In the extracted folder, `git status` is clean, `git log` shows the original messages and dates, and `git fsck` passes.
+  - An uncommitted edit is *not* in the zip.
+  - The Files action is hidden on group folders, received shares and multiple selections.
+  - A folder with no history shows the error banner in Directory Detail and the error dialog in the Files app, with no extra "action failed" toast. That last point depends on how the Files app treats a `null` result; with it confirmed, the `TODO` in `downloadWithHistory.js` was replaced by a note.
+
 ## [0.3.5] - 2026-12-04
 
 The first public release. GitCloud can now be installed from a ready-to-run tarball on [GitHub Releases](https://github.com/zschaub/gitcloud/releases), with no Node or Composer needed on the server, or tried out in a throwaway Docker container with `quickstart.sh`. The app's own PHP and JavaScript are unchanged.

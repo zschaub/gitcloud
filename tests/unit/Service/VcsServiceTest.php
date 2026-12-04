@@ -14,6 +14,7 @@ use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\Files\Folder;
 use OCP\Files\Storage\IStorage;
 use OCP\IAppConfig;
+use OCP\IDateTimeZone;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 
@@ -2532,5 +2533,271 @@ final class VcsServiceTest extends TestCase {
 
 		$rootIds = array_map(static fn (Snapshot $s): int => $s->getId(), $service->getDirectorySnapshots('testuser', '/'));
 		$this->assertSame([4], $rootIds);
+	}
+
+	private function exportService(?IAppManager $appManager = null, ?IAppConfig $appConfig = null, ?IDateTimeZone $dateTimeZone = null): VcsService {
+		$timeFactory = $this->createMock(ITimeFactory::class);
+		$timeFactory->method('getTime')->willReturn(time());
+
+		return new VcsService(
+			$this->createMock(LoggerInterface::class),
+			$this->createMock(SnapshotMapper::class),
+			$timeFactory,
+			$appManager,
+			$appConfig,
+			$dateTimeZone,
+		);
+	}
+
+	/**
+	 * Extracts an export zip beside the test repository, deletes the zip, and returns
+	 * the extraction directory (the exported folder sits inside it).
+	 */
+	private function extractExport(string $zipPath): string {
+		$target = $this->tmpHomePath . '/extracted';
+		mkdir($target);
+		$zip = new \ZipArchive();
+		$this->assertTrue($zip->open($zipPath) === true);
+		$this->assertTrue($zip->extractTo($target));
+		$zip->close();
+		unlink($zipPath);
+
+		return $target;
+	}
+
+	/**
+	 * Runs git in an extracted export and returns its stdout, failing the test if git does.
+	 */
+	private function gitInExport(string $repository, string $args): string {
+		$output = [];
+		$exitCode = 0;
+		exec('git -C ' . escapeshellarg($repository) . ' ' . $args . ' 2>&1', $output, $exitCode);
+		$this->assertSame(0, $exitCode, 'git ' . $args . ' failed: ' . implode("\n", $output));
+
+		return implode("\n", $output);
+	}
+
+	/**
+	 * A raw commit object without its tree and parent lines: what an export has to keep
+	 * byte for byte.
+	 */
+	private function commitWithoutTreeAndParents(string $gitPrefix, string $commit): string {
+		$raw = (string)shell_exec($gitPrefix . ' cat-file commit ' . escapeshellarg($commit));
+
+		return (string)preg_replace('/^(tree|parent) [0-9a-f]+\n/m', '', $raw);
+	}
+
+	public function testExportDirectoryWithHistoryContainsOnlyTheFolderAndItsOwnHistory(): void {
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['Docs/a.txt' => "a\n", 'Other/o.txt' => "o\n"], 'first');
+		$docsCommit = $this->commitFiles(['Docs/sub/b.txt' => "b\n"], "docs b\n\nwith a body");
+		$this->commitFiles(['Other/o.txt' => "o2\n"], 'other only');
+		$otherBlobs = [
+			trim((string)shell_exec($this->gitCommand() . ' rev-parse HEAD:Other/o.txt')),
+			trim((string)shell_exec($this->gitCommand() . ' rev-parse HEAD~2:Other/o.txt')),
+		];
+		// An uncommitted edit on disk must not reach the export.
+		file_put_contents($this->tmpRepoPath . '/Docs/a.txt', "uncommitted\n");
+
+		$result = $this->exportService()->exportDirectoryWithHistory($this->tmpRepoPath, 'Docs', 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame('Docs.zip', $result['filename']);
+		$exported = $this->extractExport($result['path']) . '/Docs';
+
+		$this->assertSame("a\n", file_get_contents($exported . '/a.txt'));
+		$this->assertSame("b\n", file_get_contents($exported . '/sub/b.txt'));
+		$this->assertFileDoesNotExist($exported . '/Other');
+		$this->assertSame('', $this->gitInExport($exported, 'status --porcelain'));
+		$this->gitInExport($exported, 'fsck --no-progress --strict');
+		$this->assertSame("docs b\nfirst", $this->gitInExport($exported, 'log --format=%s'));
+		$this->assertSame('main', $this->gitInExport($exported, 'symbolic-ref --short HEAD'));
+
+		// Author, committer, both dates and the whole message survive unchanged.
+		$this->assertSame(
+			$this->commitWithoutTreeAndParents($this->gitCommand(), $docsCommit),
+			$this->commitWithoutTreeAndParents('git -C ' . escapeshellarg($exported), 'HEAD'),
+		);
+
+		// No object from outside the folder is left in the exported repository.
+		$objects = $this->gitInExport($exported, 'cat-file --batch-all-objects --batch-check');
+		foreach ($otherBlobs as $blob) {
+			$this->assertStringNotContainsString($blob, $objects);
+		}
+		$this->assertFileDoesNotExist($exported . '/.git/objects/info/alternates');
+
+		// Nothing that names the server: no reflog (user and host name), and no
+		// update-server-info files.
+		$this->assertDirectoryDoesNotExist($exported . '/.git/logs');
+		$this->assertFileDoesNotExist($exported . '/.git/info/refs');
+		$this->assertFileDoesNotExist($exported . '/.git/objects/info/packs');
+	}
+
+	public function testExportDirectoryWithHistoryTreatsGlobCharactersInTheFolderNameLiterally(): void {
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['a*/x.txt' => "x\n"], 'glob folder');
+		$this->commitFiles(['ab/y.txt' => "y\n"], 'sibling folder');
+
+		$result = $this->exportService()->exportDirectoryWithHistory($this->tmpRepoPath, 'a*', 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$exported = $this->extractExport($result['path']) . '/a*';
+		$this->assertSame('glob folder', $this->gitInExport($exported, 'log --format=%s'));
+		$this->assertSame('x.txt', $this->gitInExport($exported, 'ls-files'));
+	}
+
+	public function testExportDirectoryWithHistoryAtTheRootExportsTheWholeRepository(): void {
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['top.txt' => "t\n"], 'top');
+		$this->commitFiles(['Docs/a.txt' => "a\n"], 'docs');
+
+		$result = $this->exportService()->exportDirectoryWithHistory($this->tmpRepoPath, '/', 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame('gitcloud-export.zip', $result['filename']);
+		$exported = $this->extractExport($result['path']) . '/gitcloud-export';
+		$this->assertSame("docs\ntop", $this->gitInExport($exported, 'log --format=%s'));
+		$this->assertSame("Docs/a.txt\ntop.txt", $this->gitInExport($exported, 'ls-files'));
+		$this->assertSame('', $this->gitInExport($exported, 'status --porcelain'));
+	}
+
+	public function testExportDirectoryWithHistoryKeepsAnEmptyTreeCommitWhereTheFolderWasDeleted(): void {
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['Docs/a.txt' => "a\n"], 'add');
+		$this->commitFiles(['Docs/a.txt' => null], 'delete');
+		$this->commitFiles(['Docs/c.txt' => "c\n"], 'recreate');
+
+		$result = $this->exportService()->exportDirectoryWithHistory($this->tmpRepoPath, 'Docs', 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$exported = $this->extractExport($result['path']) . '/Docs';
+		$this->assertSame("recreate\ndelete\nadd", $this->gitInExport($exported, 'log --format=%s'));
+		$this->assertSame($this->gitInExport($exported, 'hash-object -t tree /dev/null'), $this->gitInExport($exported, 'rev-parse HEAD~1^{tree}'));
+		$this->assertSame('c.txt', $this->gitInExport($exported, 'ls-files'));
+		$this->gitInExport($exported, 'fsck --no-progress');
+	}
+
+	public function testExportDirectoryWithHistoryDoesNotTreatAFileWithTheFolderNameAsTheFolder(): void {
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['Docs' => "a file\n"], 'file named Docs');
+		$this->commitFiles(['Docs' => null], 'remove file');
+		$this->commitFiles(['Docs/a.txt' => "a\n"], 'folder named Docs');
+
+		$result = $this->exportService()->exportDirectoryWithHistory($this->tmpRepoPath, 'Docs', 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$exported = $this->extractExport($result['path']) . '/Docs';
+		$this->assertSame('folder named Docs', $this->gitInExport($exported, 'log --format=%s'));
+	}
+
+	public function testExportDirectoryWithHistoryFailsClearlyWithoutHistory(): void {
+		$this->tmpRepoPath = $this->createWorkingTree();
+		$service = $this->exportService();
+
+		$noRepository = $service->exportDirectoryWithHistory($this->tmpRepoPath, 'Docs', 'testuser');
+		$this->assertFalse($noRepository['success']);
+		$this->assertSame('No commit history has been created yet.', $noRepository['message']);
+
+		exec($this->gitInitCommand());
+		exec($this->gitCommand() . ' config user.email "test@example.com"');
+		exec($this->gitCommand() . ' config user.name "Test"');
+		$this->commitFiles(['Docs/a.txt' => "a\n"], 'docs');
+
+		$neverCommitted = $service->exportDirectoryWithHistory($this->tmpRepoPath, 'Nope', 'testuser');
+		$this->assertFalse($neverCommitted['success']);
+		$this->assertSame('This folder has no GitCloud history.', $neverCommitted['message']);
+
+		$escaping = $service->exportDirectoryWithHistory($this->tmpRepoPath, '../other', 'testuser');
+		$this->assertFalse($escaping['success']);
+		$this->assertStringStartsWith('Invalid folder path', $escaping['message']);
+	}
+
+	public function testExportDirectoryWithHistoryReportsBusyWhileTheRepositoryIsLocked(): void {
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['Docs/a.txt' => "a\n"], 'docs');
+		$holder = fopen($this->tmpHomePath . '/' . VcsService::GIT_DIRECTORY_NAME . '.lock', 'c');
+		$this->assertTrue(flock($holder, LOCK_EX | LOCK_NB));
+
+		try {
+			$result = $this->exportService()->exportDirectoryWithHistory($this->tmpRepoPath, 'Docs', 'testuser');
+		} finally {
+			flock($holder, LOCK_UN);
+			fclose($holder);
+		}
+
+		$this->assertFalse($result['success']);
+		$this->assertSame(VcsService::REPOSITORY_BUSY_MESSAGE, $result['message']);
+	}
+
+	public function testExportDirectoryWithHistoryDatesZipEntriesInTheUsersTimezone(): void {
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['Docs/a.txt' => "a\n"], 'first');
+
+		// 2026-12-04 16:00:00 UTC is 11:00:00 in New York.
+		$timeFactory = $this->createMock(ITimeFactory::class);
+		$timeFactory->method('getTime')->willReturn(1796400000);
+		$dateTimeZone = $this->createMock(IDateTimeZone::class);
+		$dateTimeZone->expects($this->atLeastOnce())->method('getTimeZone')
+			->with(1796400000, 'testuser')
+			->willReturn(new \DateTimeZone('America/New_York'));
+		$service = new VcsService($this->createMock(LoggerInterface::class), $this->createMock(SnapshotMapper::class), $timeFactory, null, null, $dateTimeZone);
+
+		$result = $service->exportDirectoryWithHistory($this->tmpRepoPath, 'Docs', 'testuser');
+		$this->assertTrue($result['success'], $result['message']);
+		$zip = new \ZipArchive();
+		$this->assertTrue($zip->open($result['path']) === true);
+		$opsys = 0;
+		$attributes = 0;
+		$this->assertTrue($zip->getExternalAttributesName('Docs/', $opsys, $attributes));
+		$zip->close();
+		$this->assertSame(\ZipArchive::OPSYS_UNIX, $opsys);
+		$this->assertSame(0040755, ($attributes >> 16) & 0xFFFF, 'the top-level folder is rwxr-xr-x');
+
+		$zipBytes = (string)file_get_contents($result['path']);
+		unlink($result['path']);
+
+		// Every local file header's DOS time and date, which unzip tools read as local time.
+		$offset = 0;
+		$entries = 0;
+		while (($offset = strpos($zipBytes, "PK\x03\x04", $offset)) !== false) {
+			/** @var array{time: int, date: int} $dos */
+			$dos = unpack('vtime/vdate', $zipBytes, $offset + 10);
+			$this->assertSame(
+				'2026-12-04 11:00:00',
+				sprintf('%04d-%02d-%02d %02d:%02d:%02d', (($dos['date'] >> 9) & 0x7F) + 1980, ($dos['date'] >> 5) & 0x0F, $dos['date'] & 0x1F, ($dos['time'] >> 11) & 0x1F, ($dos['time'] >> 5) & 0x3F, ($dos['time'] & 0x1F) * 2),
+			);
+			$entries++;
+			$offset += 4;
+		}
+		$this->assertGreaterThan(5, $entries);
+	}
+
+	public function testExportDirectoryWithHistoryWorksWithTheBundledStaticGit(): void {
+		// The static build has no subtree or filter-branch, so this proves every command
+		// the export relies on is a built-in there. It uses the real binary fetched into
+		// this checkout's bin/ directory, and skips when there is none.
+		$appPath = dirname(__DIR__, 3);
+		if (!is_executable($appPath . '/bin/' . $this->currentBundledArchDir() . '/git')) {
+			$this->markTestSkipped('No bundled static git in bin/; run composer fetch-git-static.');
+		}
+
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['Docs/a.txt' => "a\n", 'Other/o.txt' => "o\n"], 'first');
+		$this->commitFiles(['Docs/a.txt' => "a2\n"], 'second');
+
+		$appManager = $this->createMock(IAppManager::class);
+		$appManager->method('getAppPath')->with('gitcloud')->willReturn($appPath);
+		$service = $this->exportService($appManager, $this->createAppConfigWithGitBinaryMode('static'));
+
+		$result = $service->exportDirectoryWithHistory($this->tmpRepoPath, 'Docs', 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$exported = $this->extractExport($result['path']) . '/Docs';
+		$this->assertSame("second\nfirst", $this->gitInExport($exported, 'log --format=%s'));
+		$this->assertSame('', $this->gitInExport($exported, 'status --porcelain'));
+		$this->gitInExport($exported, 'fsck --no-progress --strict');
+		$this->assertDirectoryDoesNotExist($exported . '/.git/logs');
+		$this->assertFileDoesNotExist($exported . '/.git/info/refs');
+		$this->assertFileDoesNotExist($exported . '/.git/objects/info/packs');
 	}
 }

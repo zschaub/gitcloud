@@ -3299,4 +3299,90 @@ final class ApiTest extends TestCase {
 
 		$this->assertEquals(401, $controller->savePersonalIgnorePatterns(['*.bak'])->getStatus());
 	}
+
+	// ---- Export route ----
+
+	public function testExportDirectoryStreamsTheZipWithItsFilename(): void {
+		$storage = $this->createMock(IStorage::class);
+		$storage->method('isLocal')->willReturn(true);
+		$storage->method('getId')->willReturn('home::testuser');
+		[$controller, $vcsService] = $this->folderRollbackController($this->docsFolderNode($storage), null, null, $storage);
+
+		$zipPath = sys_get_temp_dir() . '/gitcloud-test-export-' . uniqid() . '.zip';
+		file_put_contents($zipPath, 'fake-zip-contents');
+		$vcsService->expects($this->once())->method('exportDirectoryWithHistory')
+			->with('/data/testuser/files', 'docs', 'testuser')
+			->willReturn(['success' => true, 'message' => 'Export created.', 'path' => $zipPath, 'filename' => 'Résumé "v2".zip']);
+
+		$response = $controller->exportDirectory('docs');
+
+		$this->assertInstanceOf(StreamResponse::class, $response);
+		$this->assertSame(200, $response->getStatus());
+		$headers = $response->getHeaders();
+		$this->assertSame('application/zip', $headers['Content-Type']);
+		$this->assertSame(
+			'attachment; filename="R_sum_v2_.zip"; filename*=UTF-8\'\'R%C3%A9sum%C3%A9%20%22v2%22.zip',
+			$headers['Content-Disposition'],
+		);
+
+		unlink($zipPath);
+	}
+
+	public function testExportDirectoryAtRootAndForAFolderThatNoLongerExists(): void {
+		[$controller, $vcsService] = $this->folderRollbackController(null, new \LogicException('root must not be resolved'));
+		$vcsService->expects($this->once())->method('exportDirectoryWithHistory')
+			->with('/data/testuser/files', '/', 'testuser')
+			->willReturn(['success' => false, 'message' => 'No commit history has been created yet.']);
+		$this->assertSame(400, $controller->exportDirectory('/')->getStatus());
+
+		[$controller, $vcsService] = $this->folderRollbackController(null, new NotFoundException());
+		$vcsService->expects($this->once())->method('exportDirectoryWithHistory')
+			->with('/data/testuser/files', 'docs', 'testuser')
+			->willReturn(['success' => false, 'message' => 'This folder has no GitCloud history.']);
+		$response = $controller->exportDirectory('/docs/');
+		$this->assertSame(400, $response->getStatus());
+		$this->assertSame(['status' => 'error', 'message' => 'This folder has no GitCloud history.'], $response->getData());
+	}
+
+	public function testExportDirectoryRejectsMissingPathsAndPathsItCannotExport(): void {
+		[$controller, $vcsService] = $this->folderRollbackController(null, new NotPermittedException());
+		$vcsService->expects($this->never())->method('exportDirectoryWithHistory');
+		$this->assertSame(400, $controller->exportDirectory('')->getStatus());
+		$this->assertSame('Folder not found: ../../etc', $controller->exportDirectory('../../etc')->getData()['message']);
+
+		$fileStorage = $this->createMock(IStorage::class);
+		$fileStorage->method('isLocal')->willReturn(true);
+		$file = $this->createMock(Node::class);
+		$file->method('getStorage')->willReturn($fileStorage);
+		[$controller, $vcsService] = $this->folderRollbackController($file, null);
+		$vcsService->expects($this->never())->method('exportDirectoryWithHistory');
+		$this->assertSame('Not a folder: docs/a.txt', $controller->exportDirectory('docs/a.txt')->getData()['message']);
+
+		$remote = $this->createMock(IStorage::class);
+		$remote->method('isLocal')->willReturn(false);
+		[$controller, $vcsService] = $this->folderRollbackController($this->docsFolderNode($remote), null);
+		$vcsService->expects($this->never())->method('exportDirectoryWithHistory');
+		$this->assertStringContainsString('not on local storage', $controller->exportDirectory('docs')->getData()['message']);
+
+		$groupFolderStorage = $this->createMock(IStorage::class);
+		$groupFolderStorage->method('isLocal')->willReturn(true);
+		$groupFolderStorage->method('getId')->willReturn('local::/data/__groupfolders/1/');
+		[$controller, $vcsService] = $this->folderRollbackController($this->docsFolderNode($groupFolderStorage), null);
+		$vcsService->expects($this->never())->method('exportDirectoryWithHistory');
+		$this->assertStringContainsString(
+			'group folders, shared folders and external storages are not supported',
+			$controller->exportDirectory('Team')->getData()['message'],
+		);
+	}
+
+	public function testExportDirectoryRequiresALoggedInUser(): void {
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn(null);
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->never())->method('exportDirectoryWithHistory');
+
+		$controller = $this->makeController($this->createMock(IRequest::class), $userSession, $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$this->assertSame(401, $controller->exportDirectory('docs')->getStatus());
+	}
 }

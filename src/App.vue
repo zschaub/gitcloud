@@ -13,10 +13,12 @@ import FileDocumentOutlineIcon from '@mdi/svg/svg/file-document-outline.svg?raw'
 import ClockOutlineIcon from '@mdi/svg/svg/clock-outline.svg?raw'
 import LinkOffIcon from '@mdi/svg/svg/link-off.svg?raw'
 import FolderClockOutlineIcon from '@mdi/svg/svg/folder-clock-outline.svg?raw'
+import FolderDownloadOutlineIcon from '@mdi/svg/svg/folder-download-outline.svg?raw'
 import { ref, computed, onMounted } from 'vue'
 import axios from '@nextcloud/axios'
 import { generateOcsUrl } from '@nextcloud/router'
 import { extractErrorMessage } from './utils/ocs'
+import { downloadBlob } from './utils/download'
 import { useConfirmButtons } from './composables/useConfirmButtons'
 
 const fileCount = ref(0)
@@ -218,6 +220,7 @@ function selectDirectory(dir: string) {
 	selectedDirectory.value = dir
 	selectedFiles.value = new Set()
 	untrackMessageType.value = null
+	exportError.value = ''
 	loadDirectoryStatus(dir)
 }
 
@@ -267,6 +270,28 @@ function openRollbackForFile(file: string) {
 
 function onRolledBack() {
 	refreshAll()
+}
+
+const isExporting = ref(false)
+const exportError = ref('')
+
+/**
+ * Downloads the selected folder as a zip holding its last committed content and a
+ * .git with only that folder's history.
+ */
+async function downloadWithHistory() {
+	if (selectedDirectory.value === null) return
+	const directory = selectedDirectory.value
+	isExporting.value = true
+	exportError.value = ''
+	const error = await downloadBlob(
+		generateOcsUrl('apps/gitcloud/export'),
+		{ directory },
+		'gitcloud-export.zip',
+		'Failed to download the folder with its history.',
+	)
+	exportError.value = error ?? ''
+	isExporting.value = false
 }
 
 interface UntrackTarget {
@@ -486,6 +511,12 @@ const untrackConfirmButtons = useConfirmButtons({
 								</template>
 								Roll back this folder…
 							</NcButton>
+							<NcButton variant="tertiary" :disabled="isExporting" @click="downloadWithHistory">
+								<template #icon>
+									<span class="file-row__history-icon" aria-hidden="true" v-html="FolderDownloadOutlineIcon" />
+								</template>
+								{{ isExporting ? 'Preparing download…' : 'Download with history' }}
+							</NcButton>
 							<NcButton variant="tertiary" @click="requestUntrackDirectory">
 								<template #icon>
 									<span class="file-row__history-icon" aria-hidden="true" v-html="LinkOffIcon" />
@@ -502,6 +533,9 @@ const untrackConfirmButtons = useConfirmButtons({
 
 					<p v-if="directoryStatusError" class="banner banner--error" role="alert">
 						{{ directoryStatusError }}
+					</p>
+					<p v-if="exportError" class="banner banner--error" role="alert">
+						{{ exportError }}
 					</p>
 
 					<section class="stats-grid stats-grid--detail">

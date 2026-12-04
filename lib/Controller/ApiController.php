@@ -477,6 +477,67 @@ class ApiController extends OCSController {
 	}
 
 	/**
+	 * Streams a zip of one folder as an ordinary Git project: its last committed content
+	 * plus a `.git` holding only that folder's history, with the folder as the
+	 * repository root. The history of other folders is never included.
+	 *
+	 * @param string $directory Directory path, as returned by GET /directories or as the Files app names it; "/" for the whole repository.
+	 * @return StreamResponse<Http::STATUS_OK, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 *
+	 * 200: Zip archive streamed.
+	 * 400: Missing or invalid folder, no history, too large, or the export failed.
+	 * 401: No user is logged in.
+	 */
+	#[NoAdminRequired]
+	#[ApiRoute(verb: 'GET', url: '/export')]
+	public function exportDirectory(string $directory = ''): StreamResponse|DataResponse {
+		if (trim($directory) === '') {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => 'Missing directory path.',
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		$resolved = $this->resolveDirectoryOrErrorResponse($directory);
+		if ($resolved instanceof DataResponse) {
+			return $resolved;
+		}
+		[, $repositoryPath, $relativeDirectory] = $resolved;
+
+		$result = $this->vcsService->exportDirectoryWithHistory(
+			$repositoryPath,
+			$relativeDirectory,
+			$this->userSession->getUser()->getUID(),
+		);
+		if (!$result['success'] || !isset($result['path'])) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => $result['message'],
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		$zipPath = $result['path'];
+		register_shutdown_function(static function () use ($zipPath): void {
+			@unlink($zipPath);
+		});
+
+		$filename = $result['filename'] ?? 'gitcloud-export.zip';
+		// A plain ASCII name for old clients, and the real one per RFC 6266 / 5987.
+		$asciiFilename = preg_replace('/[^A-Za-z0-9._-]+/', '_', $filename) ?? 'gitcloud-export.zip';
+
+		return new StreamResponse($zipPath, Http::STATUS_OK, [
+			'Content-Type' => 'application/zip',
+			'Content-Disposition' => sprintf('attachment; filename="%s"; filename*=UTF-8\'\'%s', $asciiFilename, rawurlencode($filename)),
+		]);
+	}
+
+	/**
 	 * Returns live dashboard stats (file/dir counts, total size, Git status)
 	 * for the current user's GitCloud repository. When $directory is given, the
 	 * total size and Git status are scoped to that directory's still-existing
@@ -1299,10 +1360,9 @@ class ApiController extends OCSController {
 
 	/**
 	 * Shared request handling for the two folder rollback routes, mirroring
-	 * rollbackSnapshot(): resolves the user folder, the repository and the directory,
-	 * rejecting a path core refuses, a folder on non-local storage and one outside the
-	 * user's own working tree. A folder that no longer exists falls back to its path, so
-	 * a folder deleted outright can still be restored from history.
+	 * rollbackSnapshot(): requires a snapshot ID, then resolves the folder through
+	 * resolveDirectoryOrErrorResponse(). A folder deleted outright can still be restored
+	 * from history.
 	 *
 	 * @return array{0: Folder, 1: string, 2: string}|DataResponse The user folder, the
 	 *                                                             repository path, and the
@@ -1320,6 +1380,22 @@ class ApiController extends OCSController {
 			);
 		}
 
+		return $this->resolveDirectoryOrErrorResponse($directory);
+	}
+
+	/**
+	 * Resolves the user folder, the repository and a folder given by the dashboard or the
+	 * Files app, for every route that acts on a whole folder through its history. Rejects
+	 * a path core refuses, a file, a folder on non-local storage and one outside the
+	 * user's own working tree. A folder that no longer exists falls back to its path,
+	 * since its history can still be read.
+	 *
+	 * @return array{0: Folder, 1: string, 2: string}|DataResponse The user folder, the
+	 *                                                             repository path, and the
+	 *                                                             repository-relative directory
+	 *                                                             ("/" for the root).
+	 */
+	private function resolveDirectoryOrErrorResponse(string $directory): array|DataResponse {
 		$userFolder = $this->getUserFolderOrErrorResponse();
 		if ($userFolder instanceof DataResponse) {
 			return $userFolder;

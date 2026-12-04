@@ -9,7 +9,8 @@ import { ref } from 'vue'
 import axios from '@nextcloud/axios'
 import { generateOcsUrl } from '@nextcloud/router'
 import { loadState } from '@nextcloud/initial-state'
-import { extractBlobErrorMessage, extractErrorMessage } from '../utils/ocs'
+import { extractErrorMessage } from '../utils/ocs'
+import { downloadBlob } from '../utils/download'
 import { useConfirmButtons } from '../composables/useConfirmButtons'
 import { patternsToText, textToPatterns } from '../utils/ignorePatterns'
 
@@ -48,24 +49,17 @@ async function downloadBackup() {
 	isDownloading.value = true
 	backupStatus.value = null
 	backupErrorMessage.value = ''
-	try {
-		const response = await axios.get(generateOcsUrl('apps/gitcloud/history/backup'), {
-			responseType: 'blob',
-		})
-		const url = window.URL.createObjectURL(response.data as Blob)
-		const link = document.createElement('a')
-		link.href = url
-		link.download = `gitcloud-backup-${new Date().toISOString().slice(0, 10)}.tar.gz`
-		document.body.appendChild(link)
-		link.click()
-		link.remove()
-		window.URL.revokeObjectURL(url)
-	} catch (error) {
+	const error = await downloadBlob(
+		generateOcsUrl('apps/gitcloud/history/backup'),
+		{},
+		`gitcloud-backup-${new Date().toISOString().slice(0, 10)}.tar.gz`,
+		'Failed to download backup.',
+	)
+	if (error !== null) {
 		backupStatus.value = 'error'
-		backupErrorMessage.value = await extractBlobErrorMessage(error, 'Failed to download backup.')
-	} finally {
-		isDownloading.value = false
+		backupErrorMessage.value = error
 	}
+	isDownloading.value = false
 }
 
 function openConfirm() {

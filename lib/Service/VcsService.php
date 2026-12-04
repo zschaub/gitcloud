@@ -13,6 +13,7 @@ use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\Files\Folder;
 use OCP\IAppConfig;
+use OCP\IDateTimeZone;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -27,6 +28,7 @@ class VcsService {
 	private ITimeFactory $timeFactory;
 	private ?IAppManager $appManager;
 	private ?IAppConfig $appConfig;
+	private ?IDateTimeZone $dateTimeZone;
 	private ?bool $gitAvailable = null;
 	/** @var Snapshot[] */
 	private array $snapshotCache = [];
@@ -110,6 +112,25 @@ class VcsService {
 	/** getDirectorySnapshots(): most snapshot rows returned for one folder's rollback timeline. */
 	public const MAX_DIRECTORY_TIMELINE_ENTRIES = 500;
 
+	/**
+	 * exportDirectoryWithHistory(): most commits one export replays. Each costs three git
+	 * processes, all run under the repository lock, so this also bounds how long an
+	 * export can hold up the user's other GitCloud operations.
+	 */
+	public const MAX_EXPORT_COMMITS = 5000;
+
+	/**
+	 * exportDirectoryWithHistory(): largest export, in bytes, before it is zipped - the
+	 * folder's last committed content plus its packed history.
+	 */
+	public const MAX_EXPORT_SIZE = 1073741824;
+
+	/** exportDirectoryWithHistory(): the branch the exported history is written to. */
+	private const EXPORT_BRANCH = 'main';
+
+	/** exportDirectoryWithHistory(): zip and top-level folder name when the root is exported. */
+	private const EXPORT_ROOT_NAME = 'gitcloud-export';
+
 	/** getWorkingTreeChanges(): the file differs from its last commit and has a text diff. */
 	public const WORKING_TREE_TEXT = 'text';
 	/** getWorkingTreeChanges(): the file differs from its last commit, but not as text. */
@@ -121,19 +142,20 @@ class VcsService {
 	private const BINARY_SNIFF_LENGTH = 8000;
 
 	/**
-	 * $appManager and $appConfig are nullable/optional (rather than required) so every
+	 * $appManager, $appConfig and $dateTimeZone are nullable/optional (rather than required) so every
 	 * existing direct `new VcsService(...)` call site - in tests, which don't care about
 	 * bundled-binary resolution or the configured git binary mode - keeps working
 	 * unchanged. Nextcloud's DI container still injects the real services for
 	 * production use regardless of the default, since it resolves constructor
 	 * parameters by type hint rather than by whether one is optional.
 	 */
-	public function __construct(LoggerInterface $logger, SnapshotMapper $snapshotMapper, ITimeFactory $timeFactory, ?IAppManager $appManager = null, ?IAppConfig $appConfig = null) {
+	public function __construct(LoggerInterface $logger, SnapshotMapper $snapshotMapper, ITimeFactory $timeFactory, ?IAppManager $appManager = null, ?IAppConfig $appConfig = null, ?IDateTimeZone $dateTimeZone = null) {
 		$this->logger = $logger;
 		$this->snapshotMapper = $snapshotMapper;
 		$this->timeFactory = $timeFactory;
 		$this->appManager = $appManager;
 		$this->appConfig = $appConfig;
+		$this->dateTimeZone = $dateTimeZone;
 	}
 
 	/**
@@ -779,7 +801,7 @@ class VcsService {
 	/**
 	 * Runs a git command in $cwd without invoking a shell, avoiding any need for argument escaping.
 	 * @param string[] $args
-	 * @return array{success: bool, output: string}
+	 * @return array{success: bool, output: string, stdout?: string}
 	 */
 	public function runGit(string $cwd, array $args): array {
 		$gitBinary = $this->resolveGitBinary();
@@ -2020,6 +2042,404 @@ class VcsService {
 
 		$this->logger->info(sprintf('Created a Git history backup archive for user %s', $userId));
 		return ['success' => true, 'path' => $backupPath];
+	}
+
+	/**
+	 * Builds a zip of one folder as an ordinary Git project: its last committed content,
+	 * plus a `.git` holding only that folder's history, with the folder as the
+	 * repository root. The working tree is the last *committed* content rather than the
+	 * files on disk, so `git status` in the extracted folder is clean.
+	 *
+	 * Copying the user's repository would hand out the history of every other folder
+	 * too, so a new repository is built instead (see splitDirectoryHistory()). Only git
+	 * built-ins are used, because the bundled static git has no `subtree` or
+	 * `filter-branch`. The caller streams and then deletes the returned zip.
+	 *
+	 * @param string $directory Repository-relative folder, or "/" for the whole repository.
+	 * @return array{success: bool, message: string, path?: string, filename?: string}
+	 */
+	public function exportDirectoryWithHistory(string $repositoryPath, string $directory, string $userId): array {
+		$relativeDirectory = trim($directory, '/');
+		if ($relativeDirectory !== '' && $this->escapesRepository($relativeDirectory)) {
+			return ['success' => false, 'message' => sprintf('Invalid folder path: %s', $directory)];
+		}
+
+		if (!$this->hasHeadCommit($repositoryPath)) {
+			return ['success' => false, 'message' => 'No commit history has been created yet.'];
+		}
+
+		$workDirectory = sys_get_temp_dir() . '/gitcloud-export-' . bin2hex(random_bytes(8));
+		$exportRepository = $workDirectory . '/repo';
+		if (!@mkdir($exportRepository, 0700, true)) {
+			$this->logger->warning(sprintf('Could not create the temporary export directory %s.', $exportRepository));
+			return ['success' => false, 'message' => 'Failed to prepare the export.'];
+		}
+
+		try {
+			$split = $this->withRepositoryLock(
+				$repositoryPath,
+				fn (): array => $this->splitDirectoryHistory($repositoryPath, $relativeDirectory, $workDirectory, $exportRepository),
+			);
+			if (!$split['success']) {
+				return $split;
+			}
+
+			// Checked out outside the lock: from here on only the temporary repository is
+			// read, and it no longer borrows anything from the user's.
+			$exportGitDirectory = $exportRepository . '/.git';
+			foreach ([['config', 'core.bare', 'false'], ['config', 'core.symlinks', 'false'], ['read-tree', '-u', '--reset', 'HEAD']] as $args) {
+				$result = $this->runGitIn($exportGitDirectory, $exportRepository, $args);
+				if (!$result['success']) {
+					$this->logger->warning(sprintf('git %s failed while exporting %s: %s', $args[0], $this->directoryLabel($directory), $result['output']));
+					return ['success' => false, 'message' => sprintf('Failed to export the folder: %s', $this->summariseGitOutput($result['output']))];
+				}
+			}
+
+			if ($this->directorySize($exportRepository) > self::MAX_EXPORT_SIZE) {
+				return ['success' => false, 'message' => $this->exportTooLargeMessage()];
+			}
+
+			$rootName = $relativeDirectory === '' ? self::EXPORT_ROOT_NAME : basename($relativeDirectory);
+			$zipPath = sys_get_temp_dir() . '/gitcloud-export-' . bin2hex(random_bytes(8)) . '.zip';
+			if (!$this->zipDirectory($exportRepository, $rootName, $zipPath, $this->zipEntryTime($userId))) {
+				@unlink($zipPath);
+				return ['success' => false, 'message' => 'Failed to create the zip archive.'];
+			}
+		} finally {
+			$this->removeDirectoryRecursive($workDirectory);
+		}
+
+		$this->logger->info(sprintf('Exported %s with its history for user %s', $this->directoryLabel($directory), $userId));
+		return ['success' => true, 'message' => 'Export created.', 'path' => $zipPath, 'filename' => $rootName . '.zip'];
+	}
+
+	/**
+	 * Writes the history of $relativeDirectory ('' for the whole repository) into a new
+	 * repository at $exportRepository, with that folder as its root. Runs under the
+	 * repository lock, since it reads the user's object store throughout.
+	 *
+	 * The new repository borrows the user's objects through `objects/info/alternates`.
+	 * Every commit that touched the folder is replayed in order with its tree replaced
+	 * by the folder's subtree and its parent by the previous replayed commit; the rest of
+	 * the raw commit object - author, committer, both dates and the message - is kept
+	 * byte for byte, and written with `hash-object`, which needs neither environment
+	 * variables nor stdin. A commit that leaves the folder's tree unchanged is dropped. A
+	 * commit where the folder doesn't exist (it was deleted) gets git's empty tree.
+	 * `repack -a -d` then copies in only the objects the new history reaches, and the
+	 * alternates file is removed, so nothing from outside the folder is left behind.
+	 *
+	 * @return array{success: bool, message: string}
+	 */
+	private function splitDirectoryHistory(string $repositoryPath, string $relativeDirectory, string $workDirectory, string $exportRepository): array {
+		$revListArgs = ['rev-list', '--reverse', 'HEAD'];
+		if ($relativeDirectory !== '') {
+			$revListArgs = array_merge($revListArgs, ['--', $this->literalPathspec($relativeDirectory)]);
+		}
+		$revList = $this->runGit($repositoryPath, $revListArgs);
+		if (!$revList['success']) {
+			$this->logger->warning(sprintf('git rev-list failed while exporting %s: %s', $this->directoryLabel($relativeDirectory), $revList['output']));
+			return ['success' => false, 'message' => sprintf('Failed to read the folder\'s history: %s', $this->summariseGitOutput($revList['output']))];
+		}
+
+		$commits = array_values(array_filter(
+			array_map('trim', explode("\n", $revList['stdout'] ?? $revList['output'])),
+			fn (string $line): bool => $this->isCommitHash($line),
+		));
+		if ($commits === []) {
+			return ['success' => false, 'message' => 'This folder has no GitCloud history.'];
+		}
+		if (count($commits) > self::MAX_EXPORT_COMMITS) {
+			return ['success' => false, 'message' => sprintf('This folder has too much history to export (more than %d commits).', self::MAX_EXPORT_COMMITS)];
+		}
+
+		$gitBinary = $this->resolveGitBinary();
+		if ($gitBinary === false) {
+			return ['success' => false, 'message' => $this->gitUnavailableMessage()];
+		}
+
+		$init = ProcessRunner::run([$gitBinary, 'init', '-q', $exportRepository], $workDirectory);
+		$exportGitDirectory = $exportRepository . '/.git';
+		$objectInfoDirectory = $exportGitDirectory . '/objects/info';
+		if (!$init['success'] || (!is_dir($objectInfoDirectory) && !@mkdir($objectInfoDirectory, 0700, true))) {
+			$this->logger->warning(sprintf('git init failed while exporting %s: %s', $this->directoryLabel($relativeDirectory), $init['output']));
+			return ['success' => false, 'message' => sprintf('Failed to prepare the export: %s', $this->summariseGitOutput($init['output']))];
+		}
+
+		$alternatesPath = $objectInfoDirectory . '/alternates';
+		if (@file_put_contents($alternatesPath, $this->resolveGitDirectory($repositoryPath) . '/objects' . "\n") === false) {
+			return ['success' => false, 'message' => 'Failed to prepare the export.'];
+		}
+
+		$emptyTree = $this->emptyTreeId($repositoryPath);
+		if ($emptyTree === null) {
+			return ['success' => false, 'message' => 'Failed to prepare the export.'];
+		}
+
+		$commitObjectPath = $workDirectory . '/commit';
+		$parent = null;
+		$parentTree = $emptyTree;
+		foreach ($commits as $commit) {
+			// A trailing slash makes `<commit>:<path>/` resolve only a directory, so a
+			// file that once had the folder's name never counts as the folder.
+			$treeSpec = $relativeDirectory === '' ? $commit . '^{tree}' : $commit . ':' . $relativeDirectory . '/';
+			$treeResult = $this->runGit($repositoryPath, ['rev-parse', '--verify', '--quiet', $treeSpec]);
+			$tree = trim($treeResult['stdout'] ?? $treeResult['output']);
+			if (!$treeResult['success'] || !$this->isCommitHash($tree)) {
+				$tree = $emptyTree;
+			}
+			if ($tree === $parentTree) {
+				continue;
+			}
+
+			$raw = $this->runGit($repositoryPath, ['cat-file', 'commit', $commit]);
+			if (!$raw['success'] || !isset($raw['stdout'])) {
+				$this->logger->warning(sprintf('git cat-file failed for %s while exporting %s: %s', $commit, $this->directoryLabel($relativeDirectory), $raw['output']));
+				return ['success' => false, 'message' => sprintf('Failed to read the folder\'s history: %s', $this->summariseGitOutput($raw['output']))];
+			}
+
+			if (@file_put_contents($commitObjectPath, $this->rewriteCommitObject($raw['stdout'], $tree, $parent)) === false) {
+				return ['success' => false, 'message' => 'Failed to prepare the export.'];
+			}
+
+			$written = $this->runGitIn($exportGitDirectory, null, ['hash-object', '-t', 'commit', '-w', $commitObjectPath]);
+			$newCommit = trim(explode("\n", $written['stdout'] ?? $written['output'], 2)[0]);
+			if (!$written['success'] || !$this->isCommitHash($newCommit)) {
+				$this->logger->warning(sprintf('git hash-object failed for %s while exporting %s: %s', $commit, $this->directoryLabel($relativeDirectory), $written['output']));
+				return ['success' => false, 'message' => sprintf('Failed to write the exported history: %s', $this->summariseGitOutput($written['output']))];
+			}
+
+			$parent = $newCommit;
+			$parentTree = $tree;
+		}
+
+		if ($parent === null) {
+			return ['success' => false, 'message' => 'This folder has no GitCloud history.'];
+		}
+
+		if ($this->treeSize($exportGitDirectory, $parentTree) > self::MAX_EXPORT_SIZE) {
+			return ['success' => false, 'message' => $this->exportTooLargeMessage()];
+		}
+
+		// No reflog: it would record the server's own user and host name. symbolic-ref
+		// writes one for HEAD too, so both need it switched off. `repack -n` skips
+		// update-server-info, whose info/refs and objects/info/packs only serve dumb HTTP.
+		foreach ([
+			['-c', 'core.logAllRefUpdates=false', 'update-ref', 'refs/heads/' . self::EXPORT_BRANCH, $parent],
+			['-c', 'core.logAllRefUpdates=false', 'symbolic-ref', 'HEAD', 'refs/heads/' . self::EXPORT_BRANCH],
+			['repack', '-a', '-d', '-n', '-q'],
+		] as $args) {
+			$result = $this->runGitIn($exportGitDirectory, null, $args);
+			if (!$result['success']) {
+				$this->logger->warning(sprintf('git %s failed while exporting %s: %s', implode(' ', $args), $this->directoryLabel($relativeDirectory), $result['output']));
+				return ['success' => false, 'message' => sprintf('Failed to write the exported history: %s', $this->summariseGitOutput($result['output']))];
+			}
+		}
+
+		if (!@unlink($alternatesPath)) {
+			return ['success' => false, 'message' => 'Failed to write the exported history.'];
+		}
+
+		return ['success' => true, 'message' => 'History split.'];
+	}
+
+	/**
+	 * A raw commit object with its tree replaced by $tree and its parents by $parent
+	 * (none when null). Signature headers are dropped, since a signature no longer
+	 * matches the rewritten commit. Everything else is kept exactly.
+	 */
+	private function rewriteCommitObject(string $raw, string $tree, ?string $parent): string {
+		$separator = strpos($raw, "\n\n");
+		$header = $separator === false ? rtrim($raw, "\n") : substr($raw, 0, $separator);
+		$body = $separator === false ? "\n" : substr($raw, $separator);
+
+		$lines = ['tree ' . $tree];
+		if ($parent !== null) {
+			$lines[] = 'parent ' . $parent;
+		}
+
+		$droppingContinuation = false;
+		foreach (explode("\n", $header) as $line) {
+			if ($droppingContinuation && str_starts_with($line, ' ')) {
+				continue;
+			}
+			$droppingContinuation = false;
+
+			if (str_starts_with($line, 'tree ') || str_starts_with($line, 'parent ')) {
+				continue;
+			}
+			if (str_starts_with($line, 'gpgsig ') || str_starts_with($line, 'gpgsig-sha256 ') || str_starts_with($line, 'mergetag ')) {
+				$droppingContinuation = true;
+				continue;
+			}
+
+			$lines[] = $line;
+		}
+
+		return implode("\n", $lines) . $body;
+	}
+
+	/**
+	 * Runs git against the temporary export repository. runGit() can't be used for it:
+	 * gitLocationArgs() would look for a GitCloud repository beside $workTree. Uses the
+	 * same binary runGit() does, so the admin's git binary choice still applies.
+	 * @param list<string> $args
+	 * @return array{success: bool, output: string, stdout?: string}
+	 */
+	private function runGitIn(string $gitDirectory, ?string $workTree, array $args): array {
+		$gitBinary = $this->resolveGitBinary();
+		if ($gitBinary === false) {
+			return ['success' => false, 'output' => $this->gitUnavailableMessage()];
+		}
+
+		$location = ['--git-dir=' . $gitDirectory];
+		if ($workTree !== null) {
+			$location[] = '--work-tree=' . $workTree;
+		}
+
+		return ProcessRunner::run(array_merge([$gitBinary], $location, $args), $workTree ?? $gitDirectory);
+	}
+
+	/**
+	 * Total size in bytes of the blobs in $tree, as `ls-tree -r -l` reports them. Read
+	 * before anything is checked out, so an oversized folder fails early.
+	 */
+	private function treeSize(string $gitDirectory, string $tree): int {
+		$result = $this->runGitIn($gitDirectory, null, ['ls-tree', '-r', '-l', '-z', $tree]);
+		if (!$result['success']) {
+			return 0;
+		}
+
+		$total = 0;
+		foreach (explode("\0", $result['stdout'] ?? '') as $entry) {
+			// "<mode> <type> <object> <size>\t<path>"; a submodule's size is "-".
+			$fields = preg_split('/\s+/', explode("\t", $entry, 2)[0]);
+			if ($fields !== false && isset($fields[3]) && ctype_digit($fields[3])) {
+				$total += (int)$fields[3];
+			}
+		}
+
+		return $total;
+	}
+
+	private function directorySize(string $path): int {
+		$total = 0;
+		$iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS));
+		/** @var \SplFileInfo $entry */
+		foreach ($iterator as $entry) {
+			if ($entry->isFile() && !$entry->isLink()) {
+				$total += (int)$entry->getSize();
+			}
+		}
+
+		return $total;
+	}
+
+	private function exportTooLargeMessage(): string {
+		return sprintf('This folder is too large to export (more than %d MB).', intdiv(self::MAX_EXPORT_SIZE, 1024 * 1024));
+	}
+
+	/**
+	 * Zips $sourceDirectory into $zipPath under a top-level folder named $rootName,
+	 * keeping each entry's Unix permissions so executable files stay executable.
+	 * Symbolic links are skipped rather than followed, so nothing outside
+	 * $sourceDirectory can end up in the archive; the export checks out with
+	 * core.symlinks=false, so a committed link is a plain file there anyway.
+	 *
+	 * Every entry gets $entryTime (see zipEntryTime()) as its modification time.
+	 */
+	private function zipDirectory(string $sourceDirectory, string $rootName, string $zipPath, int $entryTime): bool {
+		$zip = new \ZipArchive();
+		if ($zip->open($zipPath, \ZipArchive::CREATE | \ZipArchive::EXCL) !== true) {
+			$this->logger->warning(sprintf('Could not create the zip archive %s.', $zipPath));
+			return false;
+		}
+
+		// The top-level folder has no directory of its own on disk; give it the usual
+		// rwxr-xr-x rather than libzip's default, which reads as world-writable.
+		$zip->addEmptyDir($rootName);
+		$zip->setExternalAttributesName($rootName . '/', \ZipArchive::OPSYS_UNIX, (0040000 | 0755) << 16);
+		$zip->setMtimeName($rootName . '/', $entryTime);
+		$iterator = new \RecursiveIteratorIterator(
+			new \RecursiveDirectoryIterator($sourceDirectory, \FilesystemIterator::SKIP_DOTS),
+			\RecursiveIteratorIterator::SELF_FIRST,
+		);
+		/** @var \SplFileInfo $entry */
+		foreach ($iterator as $entry) {
+			if ($entry->isLink()) {
+				continue;
+			}
+
+			$name = $rootName . '/' . substr($entry->getPathname(), strlen($sourceDirectory) + 1);
+			$added = $entry->isDir() ? $zip->addEmptyDir($name) : $zip->addFile($entry->getPathname(), $name);
+			if (!$added) {
+				$this->logger->warning(sprintf('Could not add %s to the zip archive.', $entry->getPathname()));
+				$zip->close();
+				return false;
+			}
+			$entryName = $name . ($entry->isDir() ? '/' : '');
+			$zip->setExternalAttributesName($entryName, \ZipArchive::OPSYS_UNIX, ((int)$entry->getPerms() & 0xFFFF) << 16);
+			$zip->setMtimeName($entryName, $entryTime);
+		}
+
+		if (!$zip->close()) {
+			$this->logger->warning(sprintf('Could not write the zip archive %s.', $zipPath));
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * The timestamp to give the export's zip entries so they show the export time in
+	 * the user's own timezone. A zip entry's time has no timezone and unzip tools read
+	 * it as local time, so - like Nextcloud's own folder downloads (OC\Streamer) - the
+	 * entries carry the user's local wall-clock time. libzip turns a timestamp into that
+	 * wall-clock time with the server's *system* timezone, which is usually UTC and not
+	 * PHP's, so that conversion is measured (zipLocalTimeOffset()) and taken back out.
+	 */
+	private function zipEntryTime(string $userId): int {
+		$now = $this->timeFactory->getTime();
+		$userOffset = 0;
+		if ($this->dateTimeZone !== null) {
+			$userOffset = $this->dateTimeZone->getTimeZone($now, $userId)->getOffset(new \DateTimeImmutable('@' . (string)$now));
+		}
+
+		return $now + $userOffset - $this->zipLocalTimeOffset($now);
+	}
+
+	/**
+	 * How many seconds ahead of UTC libzip's wall-clock time is for $timestamp: zips one
+	 * empty directory with that time and reads the DOS time and date back out of its
+	 * local file header. 0 if the probe fails, i.e. the server is assumed to be on UTC.
+	 */
+	private function zipLocalTimeOffset(int $timestamp): int {
+		$probePath = sys_get_temp_dir() . '/gitcloud-zip-probe-' . bin2hex(random_bytes(8)) . '.zip';
+		$zip = new \ZipArchive();
+		if ($zip->open($probePath, \ZipArchive::CREATE | \ZipArchive::EXCL) !== true) {
+			return 0;
+		}
+		$zip->addEmptyDir('probe');
+		$zip->setMtimeName('probe/', $timestamp);
+		$closed = $zip->close();
+		$header = $closed ? @file_get_contents($probePath, false, null, 0, 14) : false;
+		@unlink($probePath);
+		if ($header === false || strlen($header) !== 14 || substr($header, 0, 4) !== "PK\x03\x04") {
+			return 0;
+		}
+
+		/** @var array{time: int, date: int} $dos */
+		$dos = unpack('vtime/vdate', $header, 10);
+		$wallClock = gmmktime(
+			($dos['time'] >> 11) & 0x1F,
+			($dos['time'] >> 5) & 0x3F,
+			($dos['time'] & 0x1F) * 2,
+			($dos['date'] >> 5) & 0x0F,
+			$dos['date'] & 0x1F,
+			(($dos['date'] >> 9) & 0x7F) + 1980,
+		);
+
+		// DOS times have two-second resolution; real offsets are whole minutes.
+		return (int)round(($wallClock - $timestamp) / 60) * 60;
 	}
 
 	/**

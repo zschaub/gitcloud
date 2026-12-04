@@ -23,9 +23,13 @@ class ProcessRunner {
 	 * status-code column can itself be a space (e.g. " M" for "modified, not
 	 * staged"), which a full trim() would silently eat from the first line.
 	 *
+	 * `stdout` is stdout alone, byte for byte, for the few callers that need git's exact
+	 * output (a raw commit object, whose message ends in a newline) rather than the
+	 * combined, trimmed `output` meant for messages and logs.
+	 *
 	 * @param list<string> $argv
 	 * @param string|null $cwd Working directory, or null to inherit the current one.
-	 * @return array{success: bool, output: string}
+	 * @return array{success: bool, output: string, stdout?: string}
 	 */
 	public static function run(array $argv, ?string $cwd = null): array {
 		// Suppressed: a failure here is deliberately captured via error_get_last() in
@@ -52,7 +56,7 @@ class ProcessRunner {
 		fclose($pipes[2]);
 		$exitCode = proc_close($process);
 
-		return ['success' => $exitCode === 0, 'output' => rtrim($stdout . "\n" . $stderr)];
+		return ['success' => $exitCode === 0, 'output' => rtrim($stdout . "\n" . $stderr), 'stdout' => (string)$stdout];
 	}
 
 	/**
