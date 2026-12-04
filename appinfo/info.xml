@@ -5,19 +5,42 @@
 >
 	<id>gitcloud</id>
 	<name>GitCloud</name>
-	<summary
-    ><![CDATA[GitCloud enhances Nextcloud's file management by integrating fundamental Git version control capabilities directly into the UI.]]></summary>
-	<description
-    ><![CDATA[The GitCloud app brings version control workflows—specifically Git's core functionality into the native Nextcloud file manager experience. Users can treat their shared cloud storage not just as a file repository, but as a tracked, auditable source of truth. Key features include right-click context menu actions for staging and committing local changes, retrieving historical snapshots (rollbacks), and maintaining version integrity with minimal effort. This minimizes the need to switch contexts to a dedicated Git client while providing critical safety nets for document collaboration.]]></description>
-	<version>0.3.4</version>
+	<summary>Commit, compare and roll back your files with Git, right from the Nextcloud Files app.</summary>
+	<description><![CDATA[GitCloud adds simple Git version control to your Nextcloud files. Right-click a file or folder, write a commit message, and GitCloud keeps a snapshot you can return to later — without leaving Nextcloud or learning Git.
+
+**Beta:** GitCloud is pre-1.0 software. Keep backups of important files, and use the history backup in Settings > Personal > GitCloud.
+
+## Features
+
+- **Add to GitCloud** in the Files app's right-click menu commits a file or a whole folder, with a line-by-line preview of what changed.
+- **A dashboard** lists every folder you track, with a per-file status: Modified, Unchanged, Uncommitted or Deleted.
+- **History and rollback** per file, with a diff of every snapshot and of exactly what a rollback will change.
+- **Folder rollback** restores a whole folder to how it looked at an earlier moment, in one step.
+- **Automatic tracking**: deleting, renaming, moving or restoring a tracked file from the trash is committed for you.
+- **Ignore patterns** keep lock files and temp files out, with an admin list and a per-user list.
+- **Settings**: admins set a file size limit and choose which git binary to use; each user can download or wipe their own history.
+
+## Fully local
+
+GitCloud never connects to GitHub or any other remote. Each user's repository lives in their Nextcloud data directory, outside their files, where it can't be reached or changed by accident.
+
+## Requirements
+
+- Nextcloud 33, 34 or 35.
+- A `git` binary for the web server user: either installed on the server, or GitCloud's bundled static git (Linux amd64/arm64), downloadable from Settings > Administration > GitCloud.
+
+Only files in your own personal storage are supported — not group folders, shares or external storages. See [Known limitations](https://github.com/zschaub/gitcloud#known-limitations).]]></description>
+	<version>0.3.5</version>
 	<licence>AGPL-3.0-or-later</licence>
-	<author mail="zschaub@proton.me" homepage="">Brian Zschau</author>
+	<author mail="zschaub@proton.me" homepage="https://github.com/zschaub">Brian Zschau</author>
 	<namespace>GitCloud</namespace>
 	<types>
 		<filesystem/>
 	</types>
 	<category>organization</category>
-	<bugs>https://github.com/zschaub/gitcloud</bugs>
+	<website>https://github.com/zschaub/gitcloud</website>
+	<bugs>https://github.com/zschaub/gitcloud/issues</bugs>
+	<repository type="git">https://github.com/zschaub/gitcloud.git</repository>
 	<dependencies>
 		<nextcloud min-version="33" max-version="35" />
 	</dependencies>
@@ -26,6 +49,12 @@
 			<step>OCA\GitCloud\Migration\MoveGitDirectoryOutOfUserFiles</step>
 		</post-migration>
 	</repair-steps>
+	<settings>
+		<admin>OCA\GitCloud\Settings\Admin</admin>
+		<admin-section>OCA\GitCloud\Settings\AdminSection</admin-section>
+		<personal>OCA\GitCloud\Settings\Personal</personal>
+		<personal-section>OCA\GitCloud\Settings\PersonalSection</personal-section>
+	</settings>
 	<navigations>
 		<navigation>
 			<id>gitcloud</id>
@@ -35,10 +64,4 @@
 			<type>link</type>
 		</navigation>
 	</navigations>
-	<settings>
-		<admin>OCA\GitCloud\Settings\Admin</admin>
-		<admin-section>OCA\GitCloud\Settings\AdminSection</admin-section>
-		<personal>OCA\GitCloud\Settings\Personal</personal>
-		<personal-section>OCA\GitCloud\Settings\PersonalSection</personal-section>
-	</settings>
 </info>

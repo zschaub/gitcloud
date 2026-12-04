@@ -1,0 +1,99 @@
+# Publishes a GitHub Release when a version tag is pushed.
+#
+#   1. bump <version> in appinfo/info.xml and add a "## [X.Y.Z]" CHANGELOG.md section
+#   2. commit and push to main
+#   3. git tag vX.Y.Z && git push origin vX.Y.Z
+#
+# The job builds the frontend and the production autoloader, packages the app with
+# build/package-release.sh (which refuses a tag that doesn't match info.xml, or a
+# version with no CHANGELOG section), and attaches gitcloud-X.Y.Z.tar.gz plus its
+# .sha256 to a release titled "GitCloud X.Y.Z (beta)".
+#
+# Releases are deliberately NOT marked as GitHub pre-releases: /releases/latest
+# skips pre-releases, and that is what the Docker quickstart resolves. "Beta" is
+# stated in the title and notes instead.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    name: Build and publish release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Read release version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Read package.json node and npm engines version
+        uses: skjnldsv/read-package-engines-version-actions@06d6baf7d8f41934ab630e97d9e6c0bc9c9ac5e4 # v3
+        id: versions
+        with:
+          fallbackNode: '^20'
+          fallbackNpm: '^11'
+
+      - name: Set up node ${{ steps.versions.outputs.nodeVersion }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ steps.versions.outputs.nodeVersion }}
+
+      - name: Set up npm ${{ steps.versions.outputs.npmVersion }}
+        run: npm i -g 'npm@${{ steps.versions.outputs.npmVersion }}'
+
+      - name: Build frontend
+        env:
+          CYPRESS_INSTALL_BINARY: 0
+          PUPPETEER_SKIP_DOWNLOAD: true
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up php 8.2
+        uses: shivammathur/setup-php@cf4cade2721270509d5b1c766ab3549210a39a2a # v2.33.0
+        with:
+          php-version: '8.2'
+          coverage: none
+          tools: composer
+
+      # --no-scripts skips post-install-cmd's `composer bin all install`, which only
+      # installs dev tooling (php-cs-fixer, psalm, ...) into vendor-bin/.
+      - name: Install production PHP dependencies
+        run: composer install --no-dev --no-scripts --optimize-autoloader --no-interaction
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: build/package-release.sh "$VERSION" dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/gitcloud-$VERSION.tar.gz" \
+            "dist/gitcloud-$VERSION.tar.gz.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "GitCloud $VERSION (beta)" \
+            --notes-file dist/release-notes.md

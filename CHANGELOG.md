@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-03
+
+The first public release. GitCloud can now be installed from a ready-to-run tarball on [GitHub Releases](https://github.com/zschaub/gitcloud/releases), with no Node or Composer needed on the server. No PHP or JavaScript changed.
+
+### Added
+
+- **A release workflow**, `.github/workflows/release.yml`. Pushing a `vX.Y.Z` tag builds the frontend (`npm ci && npm run build`) and the production autoloader (`composer install --no-dev --no-scripts`), then publishes a GitHub Release titled "GitCloud X.Y.Z (beta)" with `gitcloud-X.Y.Z.tar.gz` and its `.sha256` attached.
+  - The packaging is done by a new `build/package-release.sh VERSION OUT_DIR`, so it can also be run locally to see exactly what a release contains. It refuses a tag that doesn't match `info.xml`'s `<version>` and a version with no CHANGELOG section, and it builds the release notes from a short beta preamble plus that version's CHANGELOG section.
+  - The tarball contains only the runtime files under `gitcloud/`: `appinfo lib templates img js css vendor`, `LICENSE`, `README.md`, `CHANGELOG.md`, and `build/git-static.json` plus `build/fetch-git-static.php`. The pin file is needed by the settings page's **Download static git** button, and the fetch script lets a server fetch static git from the command line. The static binary itself (`bin/`) is not included: it is per-architecture and large.
+  - Releases are not flagged as GitHub pre-releases, because `/releases/latest` skips pre-releases. "Beta" is said in the title and notes instead.
+- README: **Install from a release (recommended)**, with the old clone-and-build steps kept as **Install from source**, plus upgrade instructions.
+
+### Changed
+
+- **`appinfo/info.xml` metadata.** The summary and description are rewritten to describe what the app actually does: the description is now Markdown with a feature list, the "fully local" note, requirements, a beta note and a link to the known limitations. The old description implied shared-storage collaboration, which GitCloud doesn't support. `<author>` gained a homepage, `<bugs>` now points at the issue tracker, and `<website>` and `<repository>` were added.
+  - **The file now validates against the App Store's `info.xsd`.** It didn't before: the empty `homepage=""` failed the URL pattern, and `<settings>` came after `<navigations>`, which the schema's sequence doesn't allow. CI's `lint-info-xml.yml` only runs on pull requests, which is why this went unnoticed. `<settings>` was moved; the order has no effect on how Nextcloud reads the file.
+- README: a **Status: beta** note at the top, and a new **Known limitations** section collecting the limits that were scattered across Requirements, Usage and ROADMAP (personal storage only, local only, git binary, Nextcloud 33–35, edits not auto-committed, renamed files and rollback, diff limits, simplified ignore patterns). Composer and Node are now marked as needed only for a source install.
+
+Verified locally: `info.xml` validates against the App Store's `info.xsd` with `xmllint`; `build/package-release.sh 0.3.5` run against this checkout's existing build produced a tarball containing only the runtime tree (no `src/`, `node_modules/`, `tests/` or `vendor-bin/`), a `.sha256` that passes `sha256sum -c`, and release notes holding exactly this section; the version guard rejected `0.3.4`; and the workflow parses as valid YAML. The workflow itself can only run on GitHub, so it is first exercised by the `v0.3.5` tag.
+
+### Releasing
+
+1. Bump `<version>` in `appinfo/info.xml` and add a `## [X.Y.Z]` section to CHANGELOG.md.
+2. Commit and push to `main`.
+3. `git tag vX.Y.Z && git push origin vX.Y.Z`, then watch the **Release** workflow (`gh run watch`) and check the release page.
+
 ## [0.3.4] - 2026-11-30
 
 ### Added
