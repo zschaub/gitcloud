@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **CI's PHPUnit job could never install dependencies.** `composer.json` pinned `config.platform.php` to `8.1`, but `nextcloud/ocp` needs PHP ≥ 8.2. The lock had been generated with `--ignore-platform-req=php` (see 0.3.0), and CI's plain `composer install` rejected it with "Your lock file does not contain a compatible set of packages." The pin is now `8.2.36`. `8.2.36` rather than `8.2`, because `roave/security-advisories` now marks PHP 8.2 versions older than 8.2.36 as vulnerable. `require.php` stays `^8.1`. The lock changed only in its content hash and `platform-overrides`. A local `composer install --dry-run` now passes for the root project and all five `vendor-bin` projects.
 
+- **Three more checks failed on every pull request**, all from `main` rather than the PR:
+  - **PHPUnit on PHP 8.2:** `setup-php` couldn't install 8.2, because `phpunit.yml` set `runner: self-hosted` on a GitHub-hosted runner. That setting tells `setup-php` not to use the PHP versions the runner already has. It now passes `GITHUB_TOKEN` like `lint-php.yml`, which installs 8.2 fine.
+  - **psalm matrix:** the check expects `psalm.xml`'s `phpVersion` to match the lowest PHP the supported Nextcloud range allows, which has been 8.2 since 0.3.0. It was still `8.1`.
+  - **openapi:** the generated `openapi*.json` files still had the old description, which comes from `info.xml`'s summary and changed in 0.3.5. Regenerated with `composer openapi`; only that line changed.
+
 ### Changed
 
 - **Dependabot** commits now use a `chore(deps)` prefix, so they pass the "Block unconventional commits" check. It no longer opens major-version PRs for `typescript` (7 isn't supported by `vue-tsc` 2), `vite` (8 isn't supported by `@nextcloud/vite-config` 2.x) or `@nextcloud/eslint-config` (9 is flat-config only).
