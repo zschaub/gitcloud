@@ -9,7 +9,7 @@
 
 ## Requirements
 
-- **A `git` binary must be available to the PHP process** (e.g. `www-data`/php-fpm) on the Nextcloud server — either installed on its `PATH`, or bundled with GitCloud as a statically-linked binary. An admin picks which from **Settings > Administration > GitCloud**: **Automatic** (prefer the bundled static binary, fall back to system git — the default), **System git** (always use PATH git), or **Static git** (always use the bundled binary, with no PATH fallback). The bundled binary is fetched either by running `composer fetch-git-static` on the server or with the **Download static git** button on that same settings page (since 0.2.5); both download and sha256-verify a pinned release of the companion [`gitcloud-git-static`](https://github.com/zschaub/gitcloud-git-static) project. This has been verified end-to-end against a real running instance — see [ROADMAP.md](ROADMAP.md)'s Phase 3 "Integrate static git" item. GitCloud has no PHP git library either way — every operation (`VcsService::runGit`/`runGitConfigGet`/`runGitConfigSet`) shells out directly to a `git` executable via `proc_open`. If no git binary can be found (bundled or on PATH, per the selected mode), commit/rollback/status requests fail with a clear error message rather than a generic one.
+- **A `git` binary must be available to the PHP process** (e.g. `www-data`/php-fpm) on the Nextcloud server — either installed on its `PATH`, or bundled with GitCloud as a statically-linked binary. An admin picks which from **Settings > Administration > GitCloud**: **Automatic** (prefer the bundled static binary, fall back to system git — the default), **System git** (always use PATH git), or **Static git** (always use the bundled binary, with no PATH fallback). The bundled binary is fetched either from the command line (`php build/fetch-git-static.php` in an installed app, or `composer fetch-git-static` in a source checkout) or with the **Download static git** button on that same settings page (since 0.2.5); both download and sha256-verify a pinned release of the companion [`gitcloud-git-static`](https://github.com/zschaub/gitcloud-git-static) project. This has been verified end-to-end against a real running instance — see [ROADMAP.md](ROADMAP.md)'s Phase 3 "Integrate static git" item. GitCloud has no PHP git library either way — every operation (`VcsService::runGit`/`runGitConfigGet`/`runGitConfigSet`) shells out directly to a `git` executable via `proc_open`. If no git binary can be found (bundled or on PATH, per the selected mode), commit/rollback/status requests fail with a clear error message rather than a generic one.
 - **Files must be in the user's own personal files.** GitCloud's Git working tree is the user's home storage only (`<data>/<user>/files`), so **group folders, shared folders received from other users, and external storages are not supported** — their files physically live elsewhere (a group folder's under `<data>/__groupfolders/<id>/`) and can't be addressed inside the repository. Since 0.2.10 GitCloud says so up front: "Add to GitCloud" doesn't appear on those files, and a commit that reaches one (e.g. a personal folder with a group folder nested inside it) is rejected with a clear message naming the offending path, rather than failing with a raw git error. Supporting them is a roadmap item — see [ROADMAP.md](ROADMAP.md)'s Phase 4.
 - **PHP 8.1+** (see `composer.json`) - in practice whatever your Nextcloud needs, which is stricter: PHP ≥ 8.2 for Nextcloud 33 and 34, PHP ≥ 8.3 for Nextcloud 35.
 - **Composer**, only needed when installing from source, to install PHP dependencies and generate the autoloader (`vendor/` is not committed to the repo; release tarballs include it).
@@ -30,6 +30,19 @@
 
 GitCloud supports **Nextcloud 33, 34 and 35** (`min-version="33" max-version="35"` in `appinfo/info.xml`); other versions aren't supported.
 
+### Try it with Docker
+
+To try GitCloud without touching an existing server, `quickstart.sh` starts a throwaway Nextcloud in Docker with the latest GitCloud release installed and enabled. It needs `docker`, `curl` and `sha256sum`:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/zschaub/gitcloud/main/quickstart.sh
+bash quickstart.sh                 # Nextcloud 35 on http://localhost:8080
+bash quickstart.sh --nextcloud 33 --port 8081 --name gc33
+bash quickstart.sh --down          # remove the container and its data
+```
+
+It prints the admin password when it finishes. Nextcloud is only reachable from this machine (`127.0.0.1`), uses SQLite, and isn't meant for real data. `bash quickstart.sh --help` lists every option.
+
 ### Install from a release (recommended)
 
 1. **Download** `gitcloud-X.Y.Z.tar.gz` and `gitcloud-X.Y.Z.tar.gz.sha256` from the [latest GitHub release](https://github.com/zschaub/gitcloud/releases/latest), and check it: `sha256sum -c gitcloud-X.Y.Z.tar.gz.sha256`. The tarball is ready to run — the frontend and PHP autoloader are already built, so you don't need Node or Composer.
@@ -48,11 +61,20 @@ To **upgrade**, replace the `gitcloud` directory with the new release's and run 
 3. **Make sure a `git` binary is available**, as in step 3 above (`composer fetch-git-static` is the source-checkout shortcut for the static binary).
 4. **Enable the app**, as in step 4 above.
 
+### Uninstall
+
+1. **Optionally, keep the history first.** Each user can download a copy from **Settings > Personal > GitCloud > Download backup**.
+2. **Remove the app:** `occ app:remove gitcloud`, or disable and remove it in **Settings > Apps**. This deletes the `gitcloud` app directory, including a bundled static git in `bin/`.
+
+Nothing else is removed. GitCloud has no uninstall steps, so each user's Git repository (`<data>/<user>/gitcloud`, plus a `gitcloud.lock` beside it), the `gitcloud_snapshots` database table and GitCloud's admin and personal settings all stay. Installing GitCloud again later picks them up where it left off.
+
+To remove the history for good, have each user use **Delete history** in **Settings > Personal > GitCloud** before you remove the app; that wipes both the Git history and the snapshot rows. Deleting the `gitcloud` directories by hand instead leaves the snapshot rows behind, and a later reinstall would list snapshots it can no longer restore.
+
 ## Usage
 
 1. **Commit a file or folder.** In the Nextcloud Files app, right-click any file or folder and choose **Add to GitCloud** from the context menu. Enter a commit message and confirm — the file (or, for a folder, every file inside it, including nested subfolders) is staged and committed to GitCloud's Git repository. Before committing, each selected text file that has changed since its last commit (or is new) has a **Show changes** button with a line-by-line diff of what you're about to commit; binary files, unchanged files and folders don't.
    - *Only files in your own personal files can be committed* (see Requirements): the action is hidden on group folders, shared folders and external storages, and committing a personal folder containing one of those is rejected with a message naming the path responsible.
-2. **Open the GitCloud tab.** Select **GitCloud** from the Nextcloud left navigation to open the dashboard.
+2. **Open the GitCloud tab.** Select **GitCloud** in the app menu at the top of Nextcloud to open the dashboard.
    - **Overview** lists every directory you've committed files under, with aggregate stats (files tracked, directories, total size, Git status) and a search box to filter the list.
    - Selecting a directory switches to **Directory Detail**, showing that directory's committed files with a per-file status of Modified, Unchanged, Uncommitted (present on disk but never committed), or Deleted. The Committed Directories list on Overview also shows "N modified"/"N uncommitted" pills per directory. From here you can select files and commit further changes, or open a file's **History** to view its snapshot timeline and roll back to an earlier version. Each snapshot has a **Show changes** button that shows a line-by-line diff of what it changed compared with the snapshot before it, and the rollback confirmation shows exactly what rolling back will change on disk before you confirm.
    - Directory Detail's **Roll back this folder…** button restores the whole folder, subfolders included, to how it looked at an earlier moment. Pick the moment from a timeline of every snapshot in the folder, check the file-by-file diff, then confirm. The whole rollback is one commit. Files added after that moment are kept, nothing is deleted, and files renamed since are skipped (roll those back from their own History).
@@ -68,4 +90,8 @@ To **upgrade**, replace the `gitcloud` directory with the new release's and run 
 
 - **App Name:** GitCloud
 - **Base Directory:** `gitcloud`
-- **Status:** Phase 1 and Phase 2 complete, plus admin/personal Settings pages (max file size limit, personal commit-history backup/deletion), automatic tracking of files deleted/renamed/moved outside GitCloud, a Git repository stored outside the user's files so Nextcloud can't reach it, and a bundled static `git` binary option. **Phase 3** (closing gaps and small fixes) is **complete** as of 0.2.11: the nine defects logged by a full code review on 2026-09-13, the eleven logged by a second deep review on 2026-09-15 — including two that could lose file content, and four accessibility defects — and that review's maintenance sweep are all done, each verified end-to-end against a real running instance. As of 0.3.0 it runs on **Nextcloud 33, 34 and 35**. **Phase 4** (genuinely new capabilities) is exploratory; its first feature, snapshot diffs, shipped in 0.3.1 (History drawer and rollback confirmation) and 0.3.2 (commit dialog preview), whole-folder rollback to a point in time followed in 0.3.3, and admin and per-user ignore patterns in 0.3.4. **Phase 5**, an opt-in two-way sync with Forgejo, is planned but not built; until it ships, GitCloud stays fully local. **0.3.5 is the first public release**, published on [GitHub Releases](https://github.com/zschaub/gitcloud/releases) as a ready-to-install tarball. See [ROADMAP.md](ROADMAP.md) for the full phase-by-phase breakdown and future plans.
+- **Status:** Phase 1 and Phase 2 complete, plus admin/personal Settings pages (max file size limit, personal commit-history backup/deletion), automatic tracking of files deleted/renamed/moved outside GitCloud, a Git repository stored outside the user's files so Nextcloud can't reach it, and a bundled static `git` binary option. **Phase 3** (closing gaps and small fixes) is **complete** as of 0.2.11: the nine defects logged by a full code review on 2026-09-13, the eleven logged by a second deep review on 2026-09-15 — including two that could lose file content, and four accessibility defects — and that review's maintenance sweep are all done, each verified end-to-end against a real running instance. As of 0.3.0 it runs on **Nextcloud 33, 34 and 35**. **Phase 4** (genuinely new capabilities) is exploratory; its first feature, snapshot diffs, shipped in 0.3.1 (History drawer and rollback confirmation) and 0.3.2 (commit dialog preview), whole-folder rollback to a point in time followed in 0.3.3, and admin and per-user ignore patterns in 0.3.4. **Phase 5**, an opt-in two-way sync with Forgejo, is planned but not built; until it ships, GitCloud stays fully local. **0.3.5 is the first public release**, published on [GitHub Releases](https://github.com/zschaub/gitcloud/releases) as a ready-to-install tarball, with a Docker quickstart script for trying it out. See [ROADMAP.md](ROADMAP.md) for the full phase-by-phase breakdown and future plans.
+
+## License and changes
+
+GitCloud is licensed under the [AGPL-3.0-or-later](LICENSE). Every release's changes are listed in [CHANGELOG.md](CHANGELOG.md). Report bugs on the [issue tracker](https://github.com/zschaub/gitcloud/issues). Report security problems privately, as described in [SECURITY.md](SECURITY.md). Contributors follow the [Code of Conduct](CODE_OF_CONDUCT.md).
