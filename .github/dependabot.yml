@@ -10,6 +10,9 @@ updates:
       time: "03:00"
       timezone: Europe/Paris
     open-pull-requests-limit: 10
+    # Conventional prefix, so "Block unconventional commits" doesn't fail every PR.
+    commit-message:
+      prefix: "chore(deps)"
   - package-ecosystem: npm
     directory: "/"
     schedule:
@@ -18,3 +21,16 @@ updates:
       time: "03:00"
       timezone: Europe/Paris
     open-pull-requests-limit: 10
+    commit-message:
+      prefix: "chore(deps)"
+    # Majors that need real migration work, not a version bump:
+    # - typescript 7: unsupported by vue-tsc 2 (`npm run typecheck`).
+    # - vite 8: @nextcloud/vite-config 2.x is built for vite 7.
+    # - @nextcloud/eslint-config 9: flat-config only; `npm run lint` uses legacy .eslintrc.cjs.
+    ignore:
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "vite"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@nextcloud/eslint-config"
+        update-types: ["version-update:semver-major"]

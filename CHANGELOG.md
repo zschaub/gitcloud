@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **CI's PHPUnit job could never install dependencies.** `composer.json` pinned `config.platform.php` to `8.1`, but `nextcloud/ocp` needs PHP ≥ 8.2. The lock had been generated with `--ignore-platform-req=php` (see 0.3.0), and CI's plain `composer install` rejected it with "Your lock file does not contain a compatible set of packages." The pin is now `8.2.36`. `8.2.36` rather than `8.2`, because `roave/security-advisories` now marks PHP 8.2 versions older than 8.2.36 as vulnerable. `require.php` stays `^8.1`. The lock changed only in its content hash and `platform-overrides`. A local `composer install --dry-run` now passes for the root project and all five `vendor-bin` projects.
+
+### Changed
+
+- **Dependabot** commits now use a `chore(deps)` prefix, so they pass the "Block unconventional commits" check. It no longer opens major-version PRs for `typescript` (7 isn't supported by `vue-tsc` 2), `vite` (8 isn't supported by `@nextcloud/vite-config` 2.x) or `@nextcloud/eslint-config` (9 is flat-config only).
+
 ## [0.3.5] - 2026-12-03
 
 The first public release. GitCloud can now be installed from a ready-to-run tarball on [GitHub Releases](https://github.com/zschaub/gitcloud/releases), with no Node or Composer needed on the server. No PHP or JavaScript changed.
