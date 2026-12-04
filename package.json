@@ -34,7 +34,7 @@
     "eslint-plugin-vuejs-accessibility": "^2.6.3",
     "typescript": "^5.9.3",
     "vite": "^7.3.8",
-    "vue-tsc": "^2.2.12"
+    "vue-tsc": "^3.3.14"
   },
   "engines": {
     "node": "^24.0.0",
