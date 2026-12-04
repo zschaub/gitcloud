@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **PHPUnit on PHP 8.2:** `setup-php` couldn't install 8.2, because `phpunit.yml` set `runner: self-hosted` on a GitHub-hosted runner. That setting tells `setup-php` not to use the PHP versions the runner already has. It now passes `GITHUB_TOKEN` like `lint-php.yml`, which installs 8.2 fine.
   - **psalm matrix:** the check expects `psalm.xml`'s `phpVersion` to match the lowest PHP the supported Nextcloud range allows, which has been 8.2 since 0.3.0. It was still `8.1`.
   - **openapi:** the generated `openapi*.json` files still had the old description, which comes from `info.xml`'s summary and changed in 0.3.5. Regenerated with `composer openapi`; only that line changed.
+- **One test failed on PHP 8.2 only.** `testRunGitSurfacesRealReasonWhenProcOpenFailsForReasonsOtherThanMissingGit` makes `proc_open()` fail by passing a working directory that doesn't exist. That only fails on PHP 8.3+, which starts processes with `posix_spawn()`. PHP 8.2 ignores the failed `chdir()` and runs the command in PHP's own working directory (checked with the official `php:8.2-cli` and `php:8.3-cli` images). The dev containers are all on 8.3, so it only showed once CI's 8.2 jobs could install PHP. The test now skips below 8.3.
 
 ### Changed
 

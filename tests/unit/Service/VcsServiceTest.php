@@ -1219,6 +1219,13 @@ final class VcsServiceTest extends TestCase {
 	}
 
 	public function testRunGitSurfacesRealReasonWhenProcOpenFailsForReasonsOtherThanMissingGit(): void {
+		// A nonexistent cwd only makes proc_open() fail on PHP 8.3+, which starts the
+		// process with posix_spawn(). PHP 8.2 forks and ignores a failed chdir(), so the
+		// command just runs in PHP's own cwd and succeeds - nothing here to assert on.
+		if (PHP_VERSION_ID < 80300) {
+			$this->markTestSkipped('proc_open() ignores a nonexistent cwd before PHP 8.3.');
+		}
+
 		$logger = $this->createMock(LoggerInterface::class);
 		$timeFactory = $this->createMock(ITimeFactory::class);
 		$snapshotMapper = $this->createMock(SnapshotMapper::class);
