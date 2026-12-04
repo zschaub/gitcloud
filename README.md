@@ -13,7 +13,7 @@
 - **Files must be in the user's own personal files.** GitCloud's Git working tree is the user's home storage only (`<data>/<user>/files`), so **group folders, shared folders received from other users, and external storages are not supported** — their files physically live elsewhere (a group folder's under `<data>/__groupfolders/<id>/`) and can't be addressed inside the repository. Since 0.2.10 GitCloud says so up front: "Add to GitCloud" doesn't appear on those files, and a commit that reaches one (e.g. a personal folder with a group folder nested inside it) is rejected with a clear message naming the offending path, rather than failing with a raw git error. Supporting them is a roadmap item — see [ROADMAP.md](ROADMAP.md)'s Phase 4.
 - **PHP 8.1+** (see `composer.json`) - in practice whatever your Nextcloud needs, which is stricter: PHP ≥ 8.2 for Nextcloud 33 and 34, PHP ≥ 8.3 for Nextcloud 35.
 - **Composer**, only needed when installing from source, to install PHP dependencies and generate the autoloader (`vendor/` is not committed to the repo; release tarballs include it).
-- **Node ^20 and npm ^11**, only needed when installing from source, to build the frontend assets (see `package.json`; release tarballs include them).
+- **Node ^24 and npm ^11.3**, only needed when installing from source, to build the frontend assets (see `package.json`; release tarballs include them). This is the same toolchain Nextcloud 33, 34 and 35 themselves build with.
 
 ## Known limitations
 
