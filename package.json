@@ -18,6 +18,7 @@
   "dependencies": {
     "@mdi/svg": "^7.4.47",
     "@nextcloud/axios": "^2.6.0",
+    "@nextcloud/event-bus": "^3.3.3",
     "@nextcloud/files": "^4.1.1",
     "@nextcloud/initial-state": "^3.0.0",
     "@nextcloud/router": "^3.1.0",

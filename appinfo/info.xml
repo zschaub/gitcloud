@@ -14,7 +14,7 @@
 
 - **Add to GitCloud** in the Files app's right-click menu commits a file or a whole folder, with a line-by-line preview of what changed.
 - **A dashboard** lists every folder you track, with a per-file status: Modified, Unchanged, Uncommitted or Deleted.
-- **History and rollback** per file, with a diff of every snapshot and of exactly what a rollback will change.
+- **History and rollback** per file, with a diff of every snapshot and of exactly what a rollback will change, from the dashboard or the Files app's sidebar.
 - **Folder rollback** restores a whole folder to how it looked at an earlier moment, in one step.
 - **Automatic tracking**: deleting, renaming, moving or restoring a tracked file from the trash is committed for you.
 - **Ignore patterns** keep lock files and temp files out, with an admin list and a per-user list.
@@ -30,7 +30,7 @@ GitCloud never connects to GitHub or any other remote. Each user's repository li
 - A `git` binary for the web server user: either installed on the server, or GitCloud's bundled static git (Linux amd64/arm64), downloadable from Settings > Administration > GitCloud.
 
 Only files in your own personal storage are supported — not group folders, shares or external storages. See [Known limitations](https://github.com/zschaub/gitcloud#known-limitations).]]></description>
-	<version>0.3.6</version>
+	<version>0.3.7</version>
 	<licence>AGPL-3.0-or-later</licence>
 	<author mail="zschaub@proton.me" homepage="https://github.com/zschaub">Brian Zschau</author>
 	<namespace>GitCloud</namespace>
