@@ -1,8 +1,8 @@
 import { registerFileAction } from '@nextcloud/files'
-import { createApp, h } from 'vue'
 // eslint-disable-next-line import/no-unresolved -- Vite-only `?raw` suffix import; eslint-plugin-import's resolver doesn't understand Vite's raw-asset query imports
 import CloudIcon from '@mdi/svg/svg/cloud-upload.svg?raw'
 import CommitDialog from '../components/CommitDialog.vue'
+import { mountDialog } from './mountDialog.js'
 
 export const addToGitCloudAction = {
 	id: 'gitcloud-add-to-gitcloud',
@@ -44,43 +44,15 @@ export const addToGitCloudAction = {
 			.filter((node) => node.type === 'folder')
 			.map((node) => node.path)
 
-		return new Promise((resolve) => {
-			const mountEl = document.createElement('div')
-			document.body.appendChild(mountEl)
-
-			let committed = false
-
-			const app = createApp({
-				data() {
-					return { open: true }
-				},
-				methods: {
-					/** @param {boolean} value Whether the dialog should stay open. */
-					onUpdateOpen(value) {
-						this.open = value
-						if (!value) {
-							app.unmount()
-							mountEl.remove()
-							resolve(committed)
-						}
-					},
-					onCommitted() {
-						committed = true
-					},
-				},
-				render() {
-					return h(CommitDialog, {
-						open: this.open,
-						files: paths,
-						folders: folderPaths,
-						'onUpdate:open': this.onUpdateOpen,
-						onCommitted: this.onCommitted,
-					})
-				},
-			})
-
-			app.mount(mountEl)
+		let committed = false
+		await mountDialog(CommitDialog, {
+			files: paths,
+			folders: folderPaths,
+			onCommitted: () => {
+				committed = true
+			},
 		})
+		return committed
 	},
 
 	order: 100,

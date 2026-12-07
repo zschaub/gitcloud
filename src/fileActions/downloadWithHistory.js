@@ -1,54 +1,10 @@
 import { registerFileAction } from '@nextcloud/files'
 import { generateOcsUrl } from '@nextcloud/router'
-import { createApp, h } from 'vue'
 import NcDialog from '@nextcloud/vue/components/NcDialog'
 // eslint-disable-next-line import/no-unresolved -- Vite-only `?raw` suffix import; eslint-plugin-import's resolver doesn't understand Vite's raw-asset query imports
 import FolderDownloadIcon from '@mdi/svg/svg/folder-download-outline.svg?raw'
 import { downloadBlob } from '../utils/download.ts'
-
-/**
- * Shows why a download failed, in a dialog mounted for the purpose like
- * addToGitCloud.js mounts its commit dialog. The message comes from the server
- * ("This folder has no GitCloud history.", a size limit, ...), which the Files app's
- * own generic "action failed" toast couldn't say.
- *
- * @param {string} message The reason the download failed.
- * @return {Promise<void>} Resolves once the dialog is closed.
- */
-function showError(message) {
-	return new Promise((resolve) => {
-		const mountEl = document.createElement('div')
-		document.body.appendChild(mountEl)
-
-		const app = createApp({
-			data() {
-				return { open: true }
-			},
-			methods: {
-				/** @param {boolean} value Whether the dialog should stay open. */
-				onUpdateOpen(value) {
-					this.open = value
-					if (!value) {
-						app.unmount()
-						mountEl.remove()
-						resolve()
-					}
-				},
-			},
-			render() {
-				return h(NcDialog, {
-					open: this.open,
-					name: 'Download with history',
-					message,
-					buttons: [{ label: 'Close', variant: 'primary' }],
-					'onUpdate:open': this.onUpdateOpen,
-				})
-			},
-		})
-
-		app.mount(mountEl)
-	})
-}
+import { mountDialog } from './mountDialog.js'
 
 export const downloadWithHistoryAction = {
 	id: 'gitcloud-download-with-history',
@@ -93,7 +49,13 @@ export const downloadWithHistoryAction = {
 			return true
 		}
 
-		await showError(error)
+		// Say why in a dialog: the server's message ("This folder has no GitCloud
+		// history.", a size limit, ...) is more than the Files app's generic toast says.
+		await mountDialog(NcDialog, {
+			name: 'Download with history',
+			message: error,
+			buttons: [{ label: 'Close', variant: 'primary' }],
+		})
 		return null
 	},
 

@@ -127,10 +127,6 @@ function formatAbsolute(unixSeconds: number): string {
 	})
 }
 
-function requestRollback(snapshot: Snapshot) {
-	confirmSnapshot.value = snapshot
-}
-
 async function confirmRollback() {
 	if (!confirmSnapshot.value || !props.filePath) return
 	isRollingBack.value = true
@@ -165,16 +161,13 @@ const confirmButtons = useConfirmButtons({
 	onCancel: cancelRollbackConfirm,
 	onConfirm: confirmRollback,
 })
-
-defineExpose({ reload: loadSnapshots })
 </script>
 
 <template>
 	<div class="file-history">
-		<p v-if="rollbackStatus === 'success'" class="file-history__banner file-history__banner--success" role="status">
-			{{ rollbackResultMessage }}
-		</p>
-		<p v-if="rollbackStatus === 'error'" class="file-history__banner file-history__banner--error" role="alert">
+		<p v-if="rollbackStatus"
+			:class="['file-history__banner', `file-history__banner--${rollbackStatus}`]"
+			:role="rollbackStatus === 'error' ? 'alert' : 'status'">
 			{{ rollbackResultMessage }}
 		</p>
 
@@ -218,7 +211,7 @@ defineExpose({ reload: loadSnapshots })
 						</div>
 						<div class="file-history__actions">
 							<span v-if="index === 0" class="file-history__current-label">Current version</span>
-							<NcButton v-else variant="secondary" @click="requestRollback(snapshot)">
+							<NcButton v-else variant="secondary" @click="confirmSnapshot = snapshot">
 								Rollback to this snapshot
 							</NcButton>
 							<NcButton v-if="!isBinaryFile"
