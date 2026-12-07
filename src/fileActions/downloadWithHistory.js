@@ -32,7 +32,7 @@ export const downloadWithHistoryAction = {
 
 	// `null` is documented by @nextcloud/files 4.x as a silent result, so the Files
 	// app adds no toast of its own on top of the dialog above (checked by hand, see
-	// CHANGELOG 0.3.6).
+	// CHANGELOG 0.4.0).
 	/**
 	 * @param {import('@nextcloud/files').ActionContext} context The nodes the action was invoked on.
 	 * @return {Promise<boolean|null>} True once the download started; null after a failure was shown.

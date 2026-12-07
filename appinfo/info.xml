@@ -30,7 +30,7 @@ GitCloud never connects to GitHub or any other remote. Each user's repository li
 - A `git` binary for the web server user: either installed on the server, or GitCloud's bundled static git (Linux amd64/arm64), downloadable from Settings > Administration > GitCloud.
 
 Only files in your own personal storage are supported — not group folders, shares or external storages. See [Known limitations](https://github.com/zschaub/gitcloud#known-limitations).]]></description>
-	<version>0.3.7</version>
+	<version>0.4.0</version>
 	<licence>AGPL-3.0-or-later</licence>
 	<author mail="zschaub@proton.me" homepage="https://github.com/zschaub">Brian Zschau</author>
 	<namespace>GitCloud</namespace>

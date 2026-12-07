@@ -1,6 +1,11 @@
 # Publishes a GitHub Release when a version tag is pushed.
 #
-#   1. bump <version> in appinfo/info.xml and add a "## [X.Y.Z]" CHANGELOG.md section
+# Between releases, changes go under "## [Unreleased]" in CHANGELOG.md and
+# <version> in appinfo/info.xml stays at the last release. To cut a release:
+#
+#   1. pick X.Y.Z (new features bump the minor version, fixes the patch), rename
+#      "## [Unreleased]" to "## [X.Y.Z] - YYYY-MM-DD", add a fresh empty
+#      "## [Unreleased]" above it, and set <version> in appinfo/info.xml to X.Y.Z
 #   2. commit and push to main
 #   3. git tag vX.Y.Z && git push origin vX.Y.Z
 #

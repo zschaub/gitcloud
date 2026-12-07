@@ -5,34 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.7] - 2026-12-04
+## [Unreleased]
 
-### Added
+## [0.4.0] - 2026-12-07
 
-- **A GitCloud tab in the Files app's sidebar** (Phase 4 "Files sidebar History tab"). Until now a file's history and rollback lived only in the dashboard: open GitCloud, pick the folder, then click **History**. Selecting a file in the Files app now offers a **GitCloud** tab, after core's Versions tab, with the same snapshot timeline, **Show changes** diffs and **Rollback to this snapshot**, diff preview included.
-  - **Which files:** files only, and only on the user's own storage, by the same `nc:mount-type` rule as **Add to GitCloud**. Group folders, received shares, external storages and folders get no tab; a folder's history stays with the dashboard's **Roll back this folder…**. A file that was never committed shows "This file isn't tracked by GitCloud yet. Use “Add to GitCloud” to commit it." A deleted file can't be selected in the Files app, so its history stays in the dashboard.
-  - **API:** Nextcloud 33, 34 and 35 all build the sidebar from `@nextcloud/files`' `registerSidebarTab()`; the old `OCA.Files.Sidebar.registerTab` is gone from all three. This was checked in the 33.0.11, 34.0.3 and 35.0.3 server sources. The tab is a Vue custom element (`gitcloud-history-sidebar-tab`, `shadowRoot: false`) defined lazily in `onInit`, the same shape as core's Versions tab (`apps/files_versions/src/sidebar_tab.ts`, identical in all three). It is registered from the existing `gitcloud-files-actions` script, so no new PHP or script entry was needed. Its code and CSS load only when the tab is first opened: Vite's preload helper adds the CSS chunks as `<link>` tags, which was confirmed in the built entry.
-  - **After a rollback** the file is re-read over WebDAV (`@nextcloud/files/dav`, the same calls as the Files app's own `fetchNode()`) and announced with `files:node:updated`, the event core's Versions tab emits after a restore. The Files app subscribes to it on 33, 34 and 35, so the file list row, preview and sidebar header pick up the new size and modification time. This adds **`@nextcloud/event-bus` ^3.3.3** as a direct dependency; it was already installed as a transitive one. If the re-read fails, the rollback still stands, and only the row stays stale until the next reload.
-  - **Not covered:** Nextcloud 35 can also open the sidebar outside the Files app. GitCloud's script loads only in the Files app, so the tab doesn't appear there. Noted in the roadmap as a follow-up.
-
-### Changed
-
-- **The History drawer's timeline is now its own component.** `RollbackPanel.vue` was split: the snapshot list, diffs, rollback confirm dialog and result banners moved into a new `FileHistoryTimeline.vue`, shared by the drawer and the sidebar tab. `RollbackPanel.vue` keeps only the drawer itself: backdrop, `role="dialog"`, focus trap, Escape and header.
-  - The `#GC-Phase3-Bug-18` behaviour is kept. The timeline reports whether its confirm dialog is open (`confirmOpenChange`), so the drawer still ignores Escape while the dialog is up, and still pulls focus back into the panel when it closes. The drawer remounts the timeline on every open, so it still starts with no stale banner or expanded diff.
-  - The timeline's padding is a CSS variable (`--gitcloud-history-padding`, 22px in the drawer, 0 in the sidebar, which pads itself), and long commit messages now wrap instead of widening a narrow sidebar.
-
-No PHP changed. The full PHPUnit suite, **282 tests, 889 assertions** (unchanged), passes on all three servers as `www-data` (`master-stable33-1`, `master-stable34-1`, `master-stable35-1`). `npm run lint`, `npm run typecheck`, `npm run stylelint` and a clean `vite build` all pass, with only the existing `v-html` warnings. `package-lock.json` otherwise changes only in `dev`/`peer` flags that npm recomputed; no other package version changed.
-
-### Manual verification
-
-- Not driven by the assistant (per AGENTS.md). **For the user to check** on 33, 34 and 35, in light and dark theme:
-  - The **GitCloud** tab appears for a file in your own files, and not for a folder, a group-folder file or a received share.
-  - A never-committed file shows the "isn't tracked by GitCloud yet" hint.
-  - The timeline, **Show changes** and rollback (with its diff preview) work, and after a rollback the file's row and preview update without a reload.
-  - Switching to another file with the sidebar open reloads the timeline.
-  - The dashboard's History drawer still works: Escape, the focus trap, and focus after the confirm dialog closes, including after a completed rollback.
-
-## [0.3.6] - 2026-12-04
+Two new Phase 4 features: downloading a folder with its own Git history, and a GitCloud history tab in the Files app's sidebar. This release combines the work drafted as 0.3.6 and 0.3.7, which were never released. It is a minor version bump because both are new features.
 
 ### Added
 
@@ -74,14 +51,39 @@ Four are `ApiTest` cases: the streamed zip and both filename forms, the root and
 
 The full PHPUnit suite, **282 tests, 889 assertions** (up from 269/751), passes on **all three** servers as `www-data` (`master-stable33-1`, `master-stable34-1`, `master-stable35-1`), each md5-checked against the host first. `composer lint`, `composer cs:check`, `npm run lint`, `npm run typecheck`, `npm run stylelint` and a clean `vite build` all pass, with only the pre-existing kind of `v-html` warnings. Psalm, run in the stable33 container on this change and on the previous code, reports no new findings apart from the same unused-route-parameter false positive every route method has. `composer openapi` was re-run for the new route, a purely additive diff.
 
+- **A GitCloud tab in the Files app's sidebar** (Phase 4 "Files sidebar History tab"). Until now a file's history and rollback lived only in the dashboard: open GitCloud, pick the folder, then click **History**. Selecting a file in the Files app now offers a **GitCloud** tab, after core's Versions tab, with the same snapshot timeline, **Show changes** diffs and **Rollback to this snapshot**, diff preview included.
+  - **Which files:** files only, and only on the user's own storage, by the same `nc:mount-type` rule as **Add to GitCloud**. Group folders, received shares, external storages and folders get no tab; a folder's history stays with the dashboard's **Roll back this folder…**. A file that was never committed shows "This file isn't tracked by GitCloud yet. Use “Add to GitCloud” to commit it." A deleted file can't be selected in the Files app, so its history stays in the dashboard.
+  - **API:** Nextcloud 33, 34 and 35 all build the sidebar from `@nextcloud/files`' `registerSidebarTab()`; the old `OCA.Files.Sidebar.registerTab` is gone from all three. This was checked in the 33.0.11, 34.0.3 and 35.0.3 server sources. The tab is a Vue custom element (`gitcloud-history-sidebar-tab`, `shadowRoot: false`) defined lazily in `onInit`, the same shape as core's Versions tab (`apps/files_versions/src/sidebar_tab.ts`, identical in all three). It is registered from the existing `gitcloud-files-actions` script, so no new PHP or script entry was needed. Its code and CSS load only when the tab is first opened: Vite's preload helper adds the CSS chunks as `<link>` tags, which was confirmed in the built entry.
+  - **After a rollback** the file is re-read over WebDAV (`@nextcloud/files/dav`, the same calls as the Files app's own `fetchNode()`) and announced with `files:node:updated`, the event core's Versions tab emits after a restore. The Files app subscribes to it on 33, 34 and 35, so the file list row, preview and sidebar header pick up the new size and modification time. This adds **`@nextcloud/event-bus` ^3.3.3** as a direct dependency; it was already installed as a transitive one. If the re-read fails, the rollback still stands, and only the row stays stale until the next reload.
+  - **Not covered:** Nextcloud 35 can also open the sidebar outside the Files app. GitCloud's script loads only in the Files app, so the tab doesn't appear there. Noted in the roadmap as a follow-up.
+
+### Changed
+
+- **The History drawer's timeline is now its own component.** `RollbackPanel.vue` was split: the snapshot list, diffs, rollback confirm dialog and result banners moved into a new `FileHistoryTimeline.vue`, shared by the drawer and the sidebar tab. `RollbackPanel.vue` keeps only the drawer itself: backdrop, `role="dialog"`, focus trap, Escape and header.
+  - The `#GC-Phase3-Bug-18` behaviour is kept. The timeline reports whether its confirm dialog is open (`confirmOpenChange`), so the drawer still ignores Escape while the dialog is up, and still pulls focus back into the panel when it closes. The drawer remounts the timeline on every open, so it still starts with no stale banner or expanded diff.
+  - The timeline's padding is a CSS variable (`--gitcloud-history-padding`, 22px in the drawer, 0 in the sidebar, which pads itself), and long commit messages now wrap instead of widening a narrow sidebar.
+- **Files-action dialogs share one mount helper.** "Add to GitCloud" and "Download with GitCloud history" each mounted their dialog outside the Files app's Vue tree with their own copy of the same code. Both now use `src/fileActions/mountDialog.js`. `FileHistoryTimeline.vue` also lost an unused `reload` export and now renders its success and error banners from one element.
+- `.nvmrc` now pins Node 24, matching `package.json`'s `engines`.
+- **Release process.** New changes now collect under `## [Unreleased]` in this file, and `<version>` in `appinfo/info.xml` stays at the last release until the next one is cut. Version numbers are only given at release time, so every number in this file is a published release. The steps are in the header of `.github/workflows/release.yml`.
+
+The sidebar tab changed no PHP. After it, the full PHPUnit suite, **282 tests, 889 assertions** (unchanged), passes on all three servers as `www-data` (`master-stable33-1`, `master-stable34-1`, `master-stable35-1`). `npm run lint`, `npm run typecheck`, `npm run stylelint` and a clean `vite build` all pass, with only the existing `v-html` warnings. `package-lock.json` otherwise changes only in `dev`/`peer` flags that npm recomputed; no other package version changed.
+
 ### Manual verification
 
-- Not driven by the assistant (per AGENTS.md). **The user checked it by hand on 2026-12-04 and reported that everything works.** Two early exports turned up the reflog leak and the 5-hour time offset described above, both fixed before this release. The checklist covered, in light and dark theme:
-  - **Download with history** in Directory Detail, and **Download with GitCloud history** on a folder in the Files app, each download `<folder>.zip`.
-  - In the extracted folder, `git status` is clean, `git log` shows the original messages and dates, and `git fsck` passes.
-  - An uncommitted edit is *not* in the zip.
-  - The Files action is hidden on group folders, received shares and multiple selections.
-  - A folder with no history shows the error banner in Directory Detail and the error dialog in the Files app, with no extra "action failed" toast. That last point depends on how the Files app treats a `null` result; with it confirmed, the `TODO` in `downloadWithHistory.js` was replaced by a note.
+- **Download with history** (checked):
+  - Not driven by the assistant (per AGENTS.md). **The user checked it by hand on 2026-12-04 and reported that everything works.** Two early exports turned up the reflog leak and the 5-hour time offset described above, both fixed before this release. The checklist covered, in light and dark theme:
+    - **Download with history** in Directory Detail, and **Download with GitCloud history** on a folder in the Files app, each download `<folder>.zip`.
+    - In the extracted folder, `git status` is clean, `git log` shows the original messages and dates, and `git fsck` passes.
+    - An uncommitted edit is *not* in the zip.
+    - The Files action is hidden on group folders, received shares and multiple selections.
+    - A folder with no history shows the error banner in Directory Detail and the error dialog in the Files app, with no extra "action failed" toast. That last point depends on how the Files app treats a `null` result; with it confirmed, the `TODO` in `downloadWithHistory.js` was replaced by a note.
+- **Sidebar History tab** (checked):
+  - Not driven by the assistant (per AGENTS.md). **The user checked it by hand on 2026-12-07 and reported that everything works.** The checklist covered, on 33, 34 and 35, in light and dark theme:
+    - The **GitCloud** tab appears for a file in your own files, and not for a folder, a group-folder file or a received share.
+    - A never-committed file shows the "isn't tracked by GitCloud yet" hint.
+    - The timeline, **Show changes** and rollback (with its diff preview) work, and after a rollback the file's row and preview update without a reload.
+    - Switching to another file with the sidebar open reloads the timeline.
+    - The dashboard's History drawer still works: Escape, the focus trap, and focus after the confirm dialog closes, including after a completed rollback.
 
 ## [0.3.5] - 2026-12-04
 
