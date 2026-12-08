@@ -14,6 +14,7 @@ import { extractErrorMessage } from '../utils/ocs'
 import { fileName } from '../utils/path'
 import { useConfirmButtons } from '../composables/useConfirmButtons'
 import SnapshotDiff from './SnapshotDiff.vue'
+import SnapshotLabelDialog from './SnapshotLabelDialog.vue'
 
 const props = withDefaults(defineProps<{
     // Sent to the API exactly as given: a leading slash (as the Files app's node.path
@@ -26,8 +27,9 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
     rolledBack: [];
-    // Whether the rollback confirm dialog is open. The History drawer needs it: while
-    // the dialog is up, the drawer's own Escape and focus-trap handling must stand down.
+    // Whether one of the timeline's dialogs (rollback confirm or snapshot name) is open.
+    // The History drawer needs it: while a dialog is up, the drawer's own Escape and
+    // focus-trap handling must stand down.
     confirmOpenChange: [open: boolean];
 }>()
 
@@ -40,6 +42,8 @@ interface Snapshot {
     // Not rendered directly: GET /diff walks it server-side to show what each
     // snapshot changed relative to the one before it.
     parentSnapshotId: number | null;
+    // The name of the commit this snapshot was recorded with, if it has one.
+    label: string | null;
 }
 
 const snapshots = ref<Snapshot[]>([])
@@ -54,6 +58,9 @@ const rollbackResultMessage = ref('')
 
 const confirmSnapshot = ref<Snapshot | null>(null)
 const isRollingBack = ref(false)
+
+// The snapshot whose name is being edited, if any.
+const labelSnapshot = ref<Snapshot | null>(null)
 
 // Snapshots whose "Show changes" diff is expanded. Each diff is fetched only when opened.
 const expandedSnapshotIds = ref<Set<number>>(new Set())
@@ -94,6 +101,7 @@ watch(
 		rollbackStatus.value = null
 		rollbackResultMessage.value = ''
 		confirmSnapshot.value = null
+		labelSnapshot.value = null
 		expandedSnapshotIds.value = new Set()
 		loadSnapshots()
 	},
@@ -101,9 +109,16 @@ watch(
 )
 
 watch(
-	() => confirmSnapshot.value !== null,
+	() => confirmSnapshot.value !== null || labelSnapshot.value !== null,
 	(isOpen) => emit('confirmOpenChange', isOpen),
 )
+
+async function onLabelSaved(message: string) {
+	labelSnapshot.value = null
+	rollbackStatus.value = 'success'
+	rollbackResultMessage.value = message
+	await loadSnapshots()
+}
 
 function formatRelative(unixSeconds: number): string {
 	const diffMs = Date.now() - unixSeconds * 1000
@@ -204,6 +219,9 @@ const confirmButtons = useConfirmButtons({
 								">
 								{{ snapshot.status === "committed" ? "Committed" : "Rolled back" }}
 							</span>
+							<span v-if="snapshot.label" class="file-history__label" :title="snapshot.label">
+								{{ snapshot.label }}
+							</span>
 						</div>
 						<div class="file-history__timestamp">
 							{{ formatRelative(snapshot.createdAt) }} · {{ formatAbsolute(snapshot.createdAt) }} ·
@@ -219,6 +237,11 @@ const confirmButtons = useConfirmButtons({
 								:aria-expanded="expandedSnapshotIds.has(snapshot.id) ? 'true' : 'false'"
 								@click="toggleChanges(snapshot.id)">
 								{{ expandedSnapshotIds.has(snapshot.id) ? "Hide changes" : "Show changes" }}
+							</NcButton>
+							<NcButton variant="tertiary"
+								:aria-label="snapshot.label ? `Rename snapshot ${snapshot.label}` : `Name snapshot: ${snapshot.message}`"
+								@click="labelSnapshot = snapshot">
+								{{ snapshot.label ? "Rename snapshot" : "Name snapshot" }}
 							</NcButton>
 						</div>
 						<SnapshotDiff v-if="!isBinaryFile && expandedSnapshotIds.has(snapshot.id)"
@@ -239,7 +262,9 @@ const confirmButtons = useConfirmButtons({
 			<p class="file-history-confirm__message">
 				This replaces the current content of
 				<strong>{{ fileName(filePath) }}</strong>
-				with the snapshot "{{ confirmSnapshot?.message }}" ({{
+				with the snapshot <template v-if="confirmSnapshot?.label">
+					<strong>{{ confirmSnapshot.label }}</strong>,
+				</template>"{{ confirmSnapshot?.message }}" ({{
 					confirmSnapshot ? formatRelative(confirmSnapshot.createdAt) : ""
 				}}). This can't be undone automatically.
 			</p>
@@ -251,6 +276,11 @@ const confirmButtons = useConfirmButtons({
 				:snapshot-id="confirmSnapshot.id"
 				against="current" />
 		</NcDialog>
+
+		<SnapshotLabelDialog
+			:snapshot="labelSnapshot"
+			@close="labelSnapshot = null"
+			@saved="onLabelSaved" />
 	</div>
 </template>
 
@@ -370,6 +400,19 @@ const confirmButtons = useConfirmButtons({
 .file-history__pill--warning {
     background-color: var(--color-warning);
     color: var(--color-warning-text);
+}
+
+.file-history__label {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 20px;
+    background-color: var(--color-primary-element-light);
+    color: var(--color-primary-element-light-text);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .file-history__timestamp {

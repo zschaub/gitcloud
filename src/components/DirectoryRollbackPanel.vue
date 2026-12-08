@@ -10,6 +10,7 @@ import { extractErrorMessage } from '../utils/ocs'
 import { fileName } from '../utils/path'
 import { useConfirmButtons } from '../composables/useConfirmButtons'
 import SnapshotDiff from './SnapshotDiff.vue'
+import SnapshotLabelDialog from './SnapshotLabelDialog.vue'
 
 /**
  * Folder rollback drawer: a merged, newest-first timeline of every snapshot of every file
@@ -38,6 +39,8 @@ interface DirectorySnapshot {
     status: string;
     createdAt: number;
     parentSnapshotId: number | null;
+    // The name of the commit this snapshot was recorded with, if it has one.
+    label: string | null;
 }
 
 const snapshots = ref<DirectorySnapshot[]>([])
@@ -49,6 +52,9 @@ const rollbackResultMessage = ref('')
 
 const confirmSnapshot = ref<DirectorySnapshot | null>(null)
 const isRollingBack = ref(false)
+
+// The snapshot whose name is being edited, if any.
+const labelSnapshot = ref<DirectorySnapshot | null>(null)
 
 const directoryLabel = computed(() => {
 	if (!props.directory || props.directory === '/') return 'Root folder'
@@ -80,6 +86,7 @@ watch(
 			rollbackStatus.value = null
 			rollbackResultMessage.value = ''
 			confirmSnapshot.value = null
+			labelSnapshot.value = null
 			loadSnapshots()
 
 			if (!previous?.[0]) {
@@ -157,6 +164,13 @@ function cancelRollbackConfirm() {
 	confirmSnapshot.value = null
 }
 
+async function onLabelSaved(message: string) {
+	labelSnapshot.value = null
+	rollbackStatus.value = 'success'
+	rollbackResultMessage.value = message
+	await loadSnapshots()
+}
+
 function close() {
 	emit('update:open', false)
 }
@@ -179,17 +193,19 @@ function focusableElements(): HTMLElement[] {
 		.filter((element) => element.offsetParent !== null)
 }
 
-// After the confirm dialog closes, focus would otherwise fall to <body>, outside the
-// backdrop this drawer's keydown handler is bound to (see RollbackPanel).
-watch(confirmSnapshot, (snapshot, previous) => {
-	if (snapshot === null && previous !== null && props.open) {
+const isDialogOpen = computed(() => confirmSnapshot.value !== null || labelSnapshot.value !== null)
+
+// After a dialog closes, focus would otherwise fall to <body>, outside the backdrop this
+// drawer's keydown handler is bound to (see RollbackPanel).
+watch(isDialogOpen, (isOpen, wasOpen) => {
+	if (!isOpen && wasOpen && props.open) {
 		nextTick(() => panelRef.value?.focus())
 	}
 })
 
 function onKeydown(event: KeyboardEvent) {
-	// While the confirm dialog is up, it owns the keyboard (see RollbackPanel).
-	if (confirmSnapshot.value !== null) return
+	// While a dialog is up, it owns the keyboard (see RollbackPanel).
+	if (isDialogOpen.value) return
 
 	if (event.key === 'Escape') {
 		close()
@@ -299,6 +315,9 @@ const confirmButtons = useConfirmButtons({
 								<span class="rollback-panel__pill" :class="statusPillClass(snapshot.status)">
 									{{ statusLabel(snapshot.status) }}
 								</span>
+								<span v-if="snapshot.label" class="rollback-panel__label" :title="snapshot.label">
+									{{ snapshot.label }}
+								</span>
 							</div>
 							<div class="rollback-panel__timestamp">
 								{{ formatRelative(snapshot.createdAt) }} · {{ formatAbsolute(snapshot.createdAt) }} ·
@@ -311,6 +330,11 @@ const confirmButtons = useConfirmButtons({
 									:aria-label="`Restore folder to this point: ${snapshot.message}, ${formatAbsolute(snapshot.createdAt)}`"
 									@click="requestRollback(snapshot)">
 									Restore folder to this point
+								</NcButton>
+								<NcButton variant="tertiary"
+									:aria-label="snapshot.label ? `Rename snapshot ${snapshot.label}` : `Name snapshot: ${snapshot.message}`"
+									@click="labelSnapshot = snapshot">
+									{{ snapshot.label ? "Rename snapshot" : "Name snapshot" }}
 								</NcButton>
 							</div>
 						</div>
@@ -327,7 +351,9 @@ const confirmButtons = useConfirmButtons({
 			@update:open="(value) => !value && cancelRollbackConfirm()">
 			<p class="rollback-confirm__message">
 				This restores every file in <strong>{{ directoryLabel }}</strong>
-				to how it looked right after "{{ confirmSnapshot?.message }}" ({{
+				to how it looked right after <template v-if="confirmSnapshot?.label">
+					<strong>{{ confirmSnapshot.label }}</strong>,
+				</template>"{{ confirmSnapshot?.message }}" ({{
 					confirmSnapshot ? formatAbsolute(confirmSnapshot.createdAt) : ""
 				}}). Files added after that are kept, nothing is deleted, and files renamed
 				since then are skipped. Uncommitted edits to the restored files are lost.
@@ -339,6 +365,11 @@ const confirmButtons = useConfirmButtons({
 				:directory="directory"
 				:snapshot-id="confirmSnapshot.id" />
 		</NcDialog>
+
+		<SnapshotLabelDialog
+			:snapshot="labelSnapshot"
+			@close="labelSnapshot = null"
+			@saved="onLabelSaved" />
 	</div>
 </template>
 
@@ -514,6 +545,19 @@ const confirmButtons = useConfirmButtons({
 .rollback-panel__pill--warning {
     background-color: var(--color-warning);
     color: var(--color-warning-text);
+}
+
+.rollback-panel__label {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 20px;
+    background-color: var(--color-primary-element-light);
+    color: var(--color-primary-element-light-text);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .rollback-panel__timestamp {

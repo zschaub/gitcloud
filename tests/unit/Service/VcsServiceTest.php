@@ -6,6 +6,8 @@ namespace Service;
 
 use OCA\GitCloud\Db\Snapshot;
 use OCA\GitCloud\Db\SnapshotMapper;
+use OCA\GitCloud\Db\Tag;
+use OCA\GitCloud\Db\TagMapper;
 use OCA\GitCloud\Service\VcsService;
 use OCP\App\AppPathNotFoundException;
 use OCP\App\IAppManager;
@@ -2535,7 +2537,7 @@ final class VcsServiceTest extends TestCase {
 		$this->assertSame([4], $rootIds);
 	}
 
-	private function exportService(?IAppManager $appManager = null, ?IAppConfig $appConfig = null, ?IDateTimeZone $dateTimeZone = null): VcsService {
+	private function exportService(?IAppManager $appManager = null, ?IAppConfig $appConfig = null, ?IDateTimeZone $dateTimeZone = null, ?TagMapper $tagMapper = null): VcsService {
 		$timeFactory = $this->createMock(ITimeFactory::class);
 		$timeFactory->method('getTime')->willReturn(time());
 
@@ -2546,6 +2548,7 @@ final class VcsServiceTest extends TestCase {
 			$appManager,
 			$appConfig,
 			$dateTimeZone,
+			$tagMapper,
 		);
 	}
 
@@ -2783,11 +2786,13 @@ final class VcsServiceTest extends TestCase {
 
 		$this->initFolderRollbackRepository();
 		$this->commitFiles(['Docs/a.txt' => "a\n", 'Other/o.txt' => "o\n"], 'first');
-		$this->commitFiles(['Docs/a.txt' => "a2\n"], 'second');
+		$second = $this->commitFiles(['Docs/a.txt' => "a2\n"], 'second');
+		$tags = [];
+		$this->labelCommit($second, 'Second draft', 'second-draft', $tags);
 
 		$appManager = $this->createMock(IAppManager::class);
 		$appManager->method('getAppPath')->with('gitcloud')->willReturn($appPath);
-		$service = $this->exportService($appManager, $this->createAppConfigWithGitBinaryMode('static'));
+		$service = $this->exportService($appManager, $this->createAppConfigWithGitBinaryMode('static'), null, $this->inMemoryTagMapper($tags));
 
 		$result = $service->exportDirectoryWithHistory($this->tmpRepoPath, 'Docs', 'testuser');
 
@@ -2796,8 +2801,335 @@ final class VcsServiceTest extends TestCase {
 		$this->assertSame("second\nfirst", $this->gitInExport($exported, 'log --format=%s'));
 		$this->assertSame('', $this->gitInExport($exported, 'status --porcelain'));
 		$this->gitInExport($exported, 'fsck --no-progress --strict');
+		$this->assertSame('second-draft', $this->gitInExport($exported, 'tag -l'));
+		$this->assertSame(
+			$this->gitInExport($exported, 'rev-parse HEAD'),
+			$this->gitInExport($exported, 'rev-parse second-draft^{commit}'),
+		);
 		$this->assertDirectoryDoesNotExist($exported . '/.git/logs');
 		$this->assertFileDoesNotExist($exported . '/.git/info/refs');
 		$this->assertFileDoesNotExist($exported . '/.git/objects/info/packs');
+	}
+
+	// ---- Named snapshots ----
+
+	/**
+	 * A TagMapper backed by $rows (a plain list of Tag entities), so the label code can be
+	 * run against real git without a database.
+	 * @param list<Tag> $rows
+	 */
+	private function inMemoryTagMapper(array &$rows): TagMapper {
+		$mapper = $this->createMock(TagMapper::class);
+		$mapper->method('findForCommit')->willReturnCallback(static function (string $userId, string $hash) use (&$rows): ?Tag {
+			foreach ($rows as $tag) {
+				if ($tag->getUserId() === $userId && $tag->getCommitHash() === $hash) {
+					return $tag;
+				}
+			}
+			return null;
+		});
+		$mapper->method('findByTagName')->willReturnCallback(static function (string $userId, string $name) use (&$rows): ?Tag {
+			foreach ($rows as $tag) {
+				if ($tag->getUserId() === $userId && $tag->getTagName() === $name) {
+					return $tag;
+				}
+			}
+			return null;
+		});
+		$mapper->method('findAllForUser')->willReturnCallback(static function (string $userId) use (&$rows): array {
+			$byCommit = [];
+			foreach ($rows as $tag) {
+				if ($tag->getUserId() === $userId) {
+					$byCommit[$tag->getCommitHash()] = $tag;
+				}
+			}
+			return $byCommit;
+		});
+		$mapper->method('insert')->willReturnCallback(static function (Tag $tag) use (&$rows): Tag {
+			$rows[] = $tag;
+			return $tag;
+		});
+		$mapper->method('update')->willReturnCallback(static fn (Tag $tag): Tag => $tag);
+		$mapper->method('delete')->willReturnCallback(static function (Tag $tag) use (&$rows): Tag {
+			$rows = array_values(array_filter($rows, static fn (Tag $row): bool => $row !== $tag));
+			return $tag;
+		});
+		$mapper->method('deleteAllForUser')->willReturnCallback(static function (string $userId) use (&$rows): void {
+			$rows = array_values(array_filter($rows, static fn (Tag $row): bool => $row->getUserId() !== $userId));
+		});
+
+		return $mapper;
+	}
+
+	/**
+	 * Labels $commit the way VcsService does - an annotated tag plus a row in $rows -
+	 * without going through it, for tests about what reads labels.
+	 * @param list<Tag> $rows
+	 */
+	private function labelCommit(string $commit, string $label, string $tagName, array &$rows): void {
+		exec($this->gitCommand() . ' tag -a -m ' . escapeshellarg($label) . ' ' . escapeshellarg($tagName) . ' ' . escapeshellarg($commit));
+		$tag = new Tag();
+		$tag->setUserId('testuser');
+		$tag->setCommitHash($commit);
+		$tag->setLabel($label);
+		$tag->setTagName($tagName);
+		$rows[] = $tag;
+	}
+
+	/**
+	 * A service whose snapshot mapper finds the snapshots in $snapshotsById for testuser
+	 * only, with a TagMapper over $tags.
+	 * @param array<int, Snapshot> $snapshotsById
+	 * @param list<Tag> $tags
+	 */
+	private function labelService(array $snapshotsById, array &$tags): VcsService {
+		$timeFactory = $this->createMock(ITimeFactory::class);
+		$timeFactory->method('getTime')->willReturn(1720000100);
+
+		$snapshotMapper = $this->createMock(SnapshotMapper::class);
+		$snapshotMapper->method('find')->willReturnCallback(static function (int $id, string $userId) use ($snapshotsById): Snapshot {
+			$snapshot = $snapshotsById[$id] ?? null;
+			if ($snapshot === null || $snapshot->getUserId() !== $userId) {
+				throw new DoesNotExistException('not found');
+			}
+			return $snapshot;
+		});
+		$snapshotMapper->method('findLatestForFileId')->willReturnCallback(static function (string $userId, int $fileId) use ($snapshotsById): ?Snapshot {
+			foreach ($snapshotsById as $snapshot) {
+				if ($snapshot->getFileId() === $fileId) {
+					return $snapshot;
+				}
+			}
+			return null;
+		});
+		$snapshotMapper->method('insert')->willReturnCallback(static fn (Snapshot $snapshot): Snapshot => $snapshot);
+
+		return new VcsService($this->createMock(LoggerInterface::class), $snapshotMapper, $timeFactory, null, null, null, $this->inMemoryTagMapper($tags));
+	}
+
+	private function gitOutput(string $args): string {
+		return trim((string)shell_exec($this->gitCommand() . ' ' . $args . ' 2>/dev/null'));
+	}
+
+	public function testSetSnapshotLabelCreatesAnAnnotatedTagOnTheSnapshotsCommit(): void {
+		$this->initFolderRollbackRepository();
+		$commit = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$tags = [];
+		$service = $this->labelService([1 => $this->makeSnapshot(1, 'a.txt', $commit, 10)], $tags);
+
+		$result = $service->setSnapshotLabel($this->tmpRepoPath, 1, "  v1 \t final ", 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame('v1 final', $result['label']);
+		$this->assertSame('v1-final', $result['tagName']);
+		$this->assertSame('tag', $this->gitOutput('cat-file -t refs/tags/v1-final'));
+		$this->assertSame($commit, $this->gitOutput('rev-parse v1-final^{commit}'));
+		$this->assertSame('v1 final', $this->gitOutput("tag -l --format='%(contents)' v1-final"));
+		$this->assertCount(1, $tags);
+		$this->assertSame($commit, $tags[0]->getCommitHash());
+		$this->assertSame('v1 final', $service->getLabelsByCommit('testuser')[$commit]);
+	}
+
+	public function testSetSnapshotLabelRenamesByMovingTheTag(): void {
+		$this->initFolderRollbackRepository();
+		$commit = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$tags = [];
+		$service = $this->labelService([1 => $this->makeSnapshot(1, 'a.txt', $commit, 10)], $tags);
+		$this->assertTrue($service->setSnapshotLabel($this->tmpRepoPath, 1, 'v1 final', 'testuser')['success']);
+
+		$result = $service->setSnapshotLabel($this->tmpRepoPath, 1, 'Release 2', 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame('release-2', $this->gitOutput('tag -l'));
+		$this->assertSame($commit, $this->gitOutput('rev-parse release-2^{commit}'));
+		$this->assertCount(1, $tags);
+		$this->assertSame('Release 2', $tags[0]->getLabel());
+		$this->assertSame('release-2', $tags[0]->getTagName());
+	}
+
+	public function testSetSnapshotLabelWithTheSameTagNameRewritesTheTagMessage(): void {
+		$this->initFolderRollbackRepository();
+		$commit = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$tags = [];
+		$service = $this->labelService([1 => $this->makeSnapshot(1, 'a.txt', $commit, 10)], $tags);
+		$this->assertTrue($service->setSnapshotLabel($this->tmpRepoPath, 1, 'v1 final', 'testuser')['success']);
+
+		$result = $service->setSnapshotLabel($this->tmpRepoPath, 1, 'V1 Final', 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame('v1-final', $this->gitOutput('tag -l'));
+		$this->assertSame('V1 Final', $this->gitOutput("tag -l --format='%(contents)' v1-final"));
+		$this->assertSame('V1 Final', $tags[0]->getLabel());
+	}
+
+	public function testSetSnapshotLabelRejectsANameAnotherCommitAlreadyHas(): void {
+		$this->initFolderRollbackRepository();
+		$first = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$second = $this->commitFiles(['a.txt' => "a2\n"], 'second');
+		$tags = [];
+		$service = $this->labelService([
+			1 => $this->makeSnapshot(1, 'a.txt', $first, 10),
+			2 => $this->makeSnapshot(2, 'a.txt', $second, 10),
+		], $tags);
+		$this->assertTrue($service->setSnapshotLabel($this->tmpRepoPath, 1, 'v1 final', 'testuser')['success']);
+
+		$result = $service->setSnapshotLabel($this->tmpRepoPath, 2, 'V1-Final', 'testuser');
+
+		$this->assertFalse($result['success']);
+		$this->assertSame('You already have a snapshot named "v1 final".', $result['message']);
+		$this->assertSame($first, $this->gitOutput('rev-parse v1-final^{commit}'));
+		$this->assertCount(1, $tags);
+	}
+
+	public function testSetSnapshotLabelRejectsInvalidLabelsAndOtherUsersSnapshots(): void {
+		$this->initFolderRollbackRepository();
+		$commit = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$foreign = $this->makeSnapshot(2, 'a.txt', $commit, 10);
+		$foreign->setUserId('someoneelse');
+		$tags = [];
+		$service = $this->labelService([1 => $this->makeSnapshot(1, 'a.txt', $commit, 10), 2 => $foreign], $tags);
+
+		$this->assertSame('A label is required.', $service->setSnapshotLabel($this->tmpRepoPath, 1, " \n ", 'testuser')['message']);
+		$this->assertSame(
+			sprintf('A label can be at most %d characters long.', VcsService::MAX_LABEL_LENGTH),
+			$service->setSnapshotLabel($this->tmpRepoPath, 1, str_repeat('x', VcsService::MAX_LABEL_LENGTH + 1), 'testuser')['message'],
+		);
+		$this->assertSame('A label needs at least one letter or number.', $service->setSnapshotLabel($this->tmpRepoPath, 1, '?? ..', 'testuser')['message']);
+		$this->assertSame('Snapshot not found.', $service->setSnapshotLabel($this->tmpRepoPath, 2, 'mine now', 'testuser')['message']);
+		$this->assertSame('Snapshot not found.', $service->setSnapshotLabel($this->tmpRepoPath, 99, 'nothing', 'testuser')['message']);
+		$this->assertSame('', $this->gitOutput('tag -l'));
+		$this->assertSame([], $tags);
+	}
+
+	/**
+	 * @return array<string, array{0: string, 1: string|null}>
+	 */
+	public static function labelTagNameProvider(): array {
+		return [
+			'spaces' => ['v1 final', 'v1-final'],
+			'case' => ['Release Candidate', 'release-candidate'],
+			'forbidden characters' => ['a/b:c~d^e?f*g[h\\i', 'a-b-c-d-e-f-g-h-i'],
+			'double dot' => ['a..b', 'a.b'],
+			'leading dash and dot' => ['-.draft', 'draft'],
+			'trailing lock' => ['backup.lock', 'backup'],
+			'reflog syntax' => ['v@{1}', 'v-1}'],
+			'unicode' => ['Ünïcode Straße', 'ünïcode-straße'],
+			'only punctuation' => ['...', null],
+			'bare at' => ['@', null],
+		];
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider('labelTagNameProvider')]
+	public function testLabelTagNameMakesAValidRefName(string $label, ?string $expected): void {
+		$this->initFolderRollbackRepository();
+		$tags = [];
+
+		$this->assertSame($expected, $this->labelService([], $tags)->labelTagName($this->tmpRepoPath, $label));
+	}
+
+	public function testRemoveSnapshotLabelDeletesTheTagAndTheRow(): void {
+		$this->initFolderRollbackRepository();
+		$commit = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$tags = [];
+		$service = $this->labelService([1 => $this->makeSnapshot(1, 'a.txt', $commit, 10)], $tags);
+		$this->assertTrue($service->setSnapshotLabel($this->tmpRepoPath, 1, 'v1 final', 'testuser')['success']);
+
+		$result = $service->removeSnapshotLabel($this->tmpRepoPath, 1, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame('', $this->gitOutput('tag -l'));
+		$this->assertSame([], $tags);
+		$this->assertSame('This snapshot has no label.', $service->removeSnapshotLabel($this->tmpRepoPath, 1, 'testuser')['message']);
+	}
+
+	public function testRemoveSnapshotLabelStillRemovesTheRowWhenTheTagIsAlreadyGone(): void {
+		$this->initFolderRollbackRepository();
+		$commit = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$tags = [];
+		$service = $this->labelService([1 => $this->makeSnapshot(1, 'a.txt', $commit, 10)], $tags);
+		$this->assertTrue($service->setSnapshotLabel($this->tmpRepoPath, 1, 'v1 final', 'testuser')['success']);
+		exec($this->gitCommand() . ' tag -d v1-final');
+
+		$result = $service->removeSnapshotLabel($this->tmpRepoPath, 1, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame([], $tags);
+	}
+
+	public function testSetSnapshotLabelReportsBusyWhileTheRepositoryIsLocked(): void {
+		$this->initFolderRollbackRepository();
+		$commit = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$tags = [];
+		$service = $this->labelService([1 => $this->makeSnapshot(1, 'a.txt', $commit, 10)], $tags);
+		$holder = fopen($this->tmpHomePath . '/' . VcsService::GIT_DIRECTORY_NAME . '.lock', 'c');
+		$this->assertTrue(flock($holder, LOCK_EX | LOCK_NB));
+
+		try {
+			$result = $service->setSnapshotLabel($this->tmpRepoPath, 1, 'v1 final', 'testuser');
+		} finally {
+			flock($holder, LOCK_UN);
+			fclose($holder);
+		}
+
+		$this->assertFalse($result['success']);
+		$this->assertSame(VcsService::REPOSITORY_BUSY_MESSAGE, $result['message']);
+		$this->assertSame('', $this->gitOutput('tag -l'));
+	}
+
+	public function testRollbackToALabelledSnapshotNamesTheLabelInTheCommitMessage(): void {
+		$this->initFolderRollbackRepository();
+		$first = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$this->commitFiles(['a.txt' => "a2\n"], 'second');
+		$tags = [];
+		$this->labelCommit($first, 'v1 final', 'v1-final', $tags);
+		$service = $this->labelService([1 => $this->makeSnapshot(1, 'a.txt', $first, 10)], $tags);
+
+		$result = $service->rollbackToSnapshot($this->tmpRepoPath, 'a.txt', 1, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame('Roll back a.txt to snapshot #1 ("v1 final")', $this->gitOutput('log -1 --format=%s'));
+	}
+
+	public function testDeleteHistoryAlsoDeletesTheUsersLabels(): void {
+		$this->initFolderRollbackRepository();
+		$commit = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$tags = [];
+		$this->labelCommit($commit, 'v1 final', 'v1-final', $tags);
+		$service = $this->labelService([], $tags);
+
+		$result = $service->deleteHistory($this->tmpRepoPath, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame([], $tags);
+	}
+
+	public function testExportDirectoryWithHistoryCarriesTheFoldersTagsOntoTheReplayedCommits(): void {
+		$this->initFolderRollbackRepository();
+		$first = $this->commitFiles(['Docs/a.txt' => "a\n", 'Other/o.txt' => "o\n"], 'first');
+		$second = $this->commitFiles(['Docs/a.txt' => "a2\n"], 'second');
+		$otherOnly = $this->commitFiles(['Other/o.txt' => "o2\n"], 'other only');
+		$tags = [];
+		$this->labelCommit($first, 'Start', 'start', $tags);
+		$this->labelCommit($second, 'Docs v2', 'docs-v2', $tags);
+		$this->labelCommit($otherOnly, 'Other', 'other', $tags);
+
+		$result = $this->exportService(null, null, null, $this->inMemoryTagMapper($tags))
+			->exportDirectoryWithHistory($this->tmpRepoPath, 'Docs', 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$exported = $this->extractExport($result['path']) . '/Docs';
+		$this->gitInExport($exported, 'fsck --no-progress --strict');
+		$this->assertSame("docs-v2\nstart", $this->gitInExport($exported, 'tag -l'));
+		$this->assertSame($this->gitInExport($exported, 'rev-parse HEAD'), $this->gitInExport($exported, 'rev-parse docs-v2^{commit}'));
+		$this->assertSame($this->gitInExport($exported, 'rev-parse HEAD~1'), $this->gitInExport($exported, 'rev-parse start^{commit}'));
+		$this->assertSame('tag', $this->gitInExport($exported, 'cat-file -t docs-v2'));
+
+		// The tagger, its date and the message survive unchanged; only the object moves.
+		$withoutObject = static fn (string $raw): string => (string)preg_replace('/^object [0-9a-f]+\n/m', '', $raw);
+		$this->assertSame(
+			$withoutObject((string)shell_exec($this->gitCommand() . ' cat-file tag docs-v2')),
+			$withoutObject((string)shell_exec('git -C ' . escapeshellarg($exported) . ' cat-file tag docs-v2')),
+		);
+		$this->assertDirectoryDoesNotExist($exported . '/.git/logs');
 	}
 }

@@ -465,6 +465,7 @@ final class ApiTest extends TestCase {
 		$vcsService->method('getSnapshotsForFile')
 			->with('testuser', 'file1.txt')
 			->willReturn([$snapshot]);
+		$vcsService->method('getLabelsByCommit')->with('testuser')->willReturn(['abc123' => 'v1 final']);
 
 		$controller = $this->makeController($request, $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
 
@@ -480,6 +481,7 @@ final class ApiTest extends TestCase {
 				'status' => 'committed',
 				'createdAt' => 1000,
 				'parentSnapshotId' => null,
+				'label' => 'v1 final',
 			],
 		], $response->getData()['snapshots']);
 	}
@@ -2874,6 +2876,7 @@ final class ApiTest extends TestCase {
 		$snapshot->setStatus('committed');
 		$snapshot->setCreatedAt(1720000000);
 		$vcsService->method('getDirectorySnapshots')->with('testuser', 'docs')->willReturn([$snapshot]);
+		$vcsService->method('getLabelsByCommit')->with('testuser')->willReturn(['fff0000' => 'other']);
 
 		$response = $controller->getDirectorySnapshots('docs');
 
@@ -2882,6 +2885,100 @@ final class ApiTest extends TestCase {
 		$this->assertSame(5, $entry['id']);
 		$this->assertSame('docs/a.txt', $entry['filePath']);
 		$this->assertSame('abc1234', $entry['commitHash']);
+		$this->assertNull($entry['label']);
+	}
+
+	// ---- Named snapshots ----
+
+	/**
+	 * A controller for the label routes, logged in as testuser, with a user folder on
+	 * local storage resolving to /data/testuser/files.
+	 *
+	 * @return array{0: ApiController, 1: VcsService&\PHPUnit\Framework\MockObject\MockObject}
+	 */
+	private function labelController(): array {
+		$user = $this->createMock(IUser::class);
+		$user->method('getUID')->willReturn('testuser');
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn($user);
+
+		$rootFolder = $this->createMock(IRootFolder::class);
+		$rootFolder->method('getUserFolder')->with('testuser')->willReturn($this->createMock(Folder::class));
+
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->method('resolveRepositoryPath')->willReturn('/data/testuser/files');
+
+		$controller = $this->makeController($this->createMock(IRequest::class), $userSession, $rootFolder, $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		return [$controller, $vcsService];
+	}
+
+	public function testSetSnapshotLabelReturnsTheSavedLabelAndTagName(): void {
+		[$controller, $vcsService] = $this->labelController();
+		$vcsService->expects($this->once())->method('setSnapshotLabel')
+			->with('/data/testuser/files', 7, 'v1 final', 'testuser')
+			->willReturn(['success' => true, 'message' => 'Named this snapshot "v1 final".', 'label' => 'v1 final', 'tagName' => 'v1-final']);
+
+		$response = $controller->setSnapshotLabel(7, 'v1 final');
+
+		$this->assertSame(200, $response->getStatus());
+		$this->assertSame('v1 final', $response->getData()['label']);
+		$this->assertSame('v1-final', $response->getData()['tagName']);
+	}
+
+	public function testSetSnapshotLabelPassesServiceErrorsOnAsBadRequest(): void {
+		[$controller, $vcsService] = $this->labelController();
+		$vcsService->method('setSnapshotLabel')
+			->willReturn(['success' => false, 'message' => 'You already have a snapshot named "v1 final".']);
+
+		$response = $controller->setSnapshotLabel(7, 'V1 Final');
+
+		$this->assertSame(400, $response->getStatus());
+		$this->assertSame('You already have a snapshot named "v1 final".', $response->getData()['message']);
+	}
+
+	public function testSetSnapshotLabelRejectsMissingParameters(): void {
+		[$controller, $vcsService] = $this->labelController();
+		$vcsService->expects($this->never())->method('setSnapshotLabel');
+
+		$this->assertSame(400, $controller->setSnapshotLabel(0, 'v1')->getStatus());
+		$this->assertSame(400, $controller->setSnapshotLabel(7, '   ')->getStatus());
+	}
+
+	public function testRemoveSnapshotLabelSucceedsAndRejectsMissingId(): void {
+		[$controller, $vcsService] = $this->labelController();
+		$vcsService->expects($this->once())->method('removeSnapshotLabel')
+			->with('/data/testuser/files', 7, 'testuser')
+			->willReturn(['success' => true, 'message' => 'Removed the label "v1 final".']);
+
+		$this->assertSame(400, $controller->removeSnapshotLabel(0)->getStatus());
+
+		$response = $controller->removeSnapshotLabel(7);
+		$this->assertSame(200, $response->getStatus());
+		$this->assertSame('success', $response->getData()['status']);
+	}
+
+	public function testRemoveSnapshotLabelPassesServiceErrorsOnAsBadRequest(): void {
+		[$controller, $vcsService] = $this->labelController();
+		$vcsService->method('removeSnapshotLabel')->willReturn(['success' => false, 'message' => 'This snapshot has no label.']);
+
+		$response = $controller->removeSnapshotLabel(7);
+
+		$this->assertSame(400, $response->getStatus());
+		$this->assertSame('This snapshot has no label.', $response->getData()['message']);
+	}
+
+	public function testLabelRoutesRequireALoggedInUser(): void {
+		$userSession = $this->createMock(IUserSession::class);
+		$userSession->method('getUser')->willReturn(null);
+		$vcsService = $this->createMock(VcsService::class);
+		$vcsService->expects($this->never())->method('setSnapshotLabel');
+		$vcsService->expects($this->never())->method('removeSnapshotLabel');
+
+		$controller = $this->makeController($this->createMock(IRequest::class), $userSession, $this->createMock(IRootFolder::class), $vcsService, $this->defaultAppConfig(), $this->defaultGitStaticBinaryService());
+
+		$this->assertSame(401, $controller->setSnapshotLabel(7, 'v1')->getStatus());
+		$this->assertSame(401, $controller->removeSnapshotLabel(7)->getStatus());
 	}
 
 	// ---- Ignore patterns (#GC-Phase4-8) ----

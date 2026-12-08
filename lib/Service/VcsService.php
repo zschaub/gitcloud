@@ -7,6 +7,8 @@ namespace OCA\GitCloud\Service;
 use OCA\GitCloud\AppInfo\Application;
 use OCA\GitCloud\Db\Snapshot;
 use OCA\GitCloud\Db\SnapshotMapper;
+use OCA\GitCloud\Db\Tag;
+use OCA\GitCloud\Db\TagMapper;
 use OCP\App\AppPathNotFoundException;
 use OCP\App\IAppManager;
 use OCP\AppFramework\Db\DoesNotExistException;
@@ -29,6 +31,7 @@ class VcsService {
 	private ?IAppManager $appManager;
 	private ?IAppConfig $appConfig;
 	private ?IDateTimeZone $dateTimeZone;
+	private ?TagMapper $tagMapper;
 	private ?bool $gitAvailable = null;
 	/** @var Snapshot[] */
 	private array $snapshotCache = [];
@@ -112,6 +115,9 @@ class VcsService {
 	/** getDirectorySnapshots(): most snapshot rows returned for one folder's rollback timeline. */
 	public const MAX_DIRECTORY_TIMELINE_ENTRIES = 500;
 
+	/** The longest label a named snapshot can have, in characters. */
+	public const MAX_LABEL_LENGTH = 100;
+
 	/**
 	 * exportDirectoryWithHistory(): most commits one export replays. Each costs three git
 	 * processes, all run under the repository lock, so this also bounds how long an
@@ -142,20 +148,21 @@ class VcsService {
 	private const BINARY_SNIFF_LENGTH = 8000;
 
 	/**
-	 * $appManager, $appConfig and $dateTimeZone are nullable/optional (rather than required) so every
+	 * $appManager, $appConfig, $dateTimeZone and $tagMapper are nullable/optional (rather than required) so every
 	 * existing direct `new VcsService(...)` call site - in tests, which don't care about
 	 * bundled-binary resolution or the configured git binary mode - keeps working
 	 * unchanged. Nextcloud's DI container still injects the real services for
 	 * production use regardless of the default, since it resolves constructor
 	 * parameters by type hint rather than by whether one is optional.
 	 */
-	public function __construct(LoggerInterface $logger, SnapshotMapper $snapshotMapper, ITimeFactory $timeFactory, ?IAppManager $appManager = null, ?IAppConfig $appConfig = null, ?IDateTimeZone $dateTimeZone = null) {
+	public function __construct(LoggerInterface $logger, SnapshotMapper $snapshotMapper, ITimeFactory $timeFactory, ?IAppManager $appManager = null, ?IAppConfig $appConfig = null, ?IDateTimeZone $dateTimeZone = null, ?TagMapper $tagMapper = null) {
 		$this->logger = $logger;
 		$this->snapshotMapper = $snapshotMapper;
 		$this->timeFactory = $timeFactory;
 		$this->appManager = $appManager;
 		$this->appConfig = $appConfig;
 		$this->dateTimeZone = $dateTimeZone;
+		$this->tagMapper = $tagMapper;
 	}
 
 	/**
@@ -318,7 +325,7 @@ class VcsService {
 		return $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $relativeFiles, $message, $userId): array {
 			$initResult = $this->ensureRepository($repositoryPath);
 			if (!$initResult['success']) {
-				return $initResult;
+				return ['success' => false, 'message' => $initResult['message'] ?? 'Failed to initialize repository.'];
 			}
 
 			$relativeFilePaths = array_column($relativeFiles, 'path');
@@ -694,8 +701,9 @@ class VcsService {
 	 * it survives deleteHistory() removing that directory underneath a waiter. No
 	 * locked operation calls another, so there is nothing here that can self-deadlock.
 	 *
-	 * @param callable(): array{success: bool, message: string} $operation
-	 * @return array{success: bool, message: string}
+	 * @template T of array{success: bool, ...}
+	 * @param callable(): T $operation
+	 * @return T|array{success: false, message: string}
 	 */
 	private function withRepositoryLock(string $repositoryPath, callable $operation): array {
 		$lockPath = $this->resolveGitDirectory($repositoryPath) . self::LOCK_FILE_SUFFIX;
@@ -813,9 +821,9 @@ class VcsService {
 
 		// Git requires user identity (name/email) to be set before creating a commit.
 		// If not configured, try to configure it using system git config defaults.
-		// Only commands that actually author a commit need this, so read-only
-		// commands (status, diff, rev-parse, ...) skip it entirely.
-		if ($args !== [] && $args[0] === 'commit') {
+		// Only commands that author a commit or an annotated tag need this, so
+		// read-only commands (status, diff, rev-parse, ...) skip it entirely.
+		if ($args !== [] && in_array($args[0], ['commit', 'tag'], true)) {
 			$configResult = $this->runGitConfigGet('user.email', $cwd);
 			$configNameResult = $this->runGitConfigGet('user.name', $cwd);
 
@@ -1036,7 +1044,7 @@ class VcsService {
 				return ['success' => false, 'message' => 'File is already at the selected snapshot.'];
 			}
 
-			$message = sprintf('Roll back %s to snapshot #%d', $relativeFilePath, $snapshotId);
+			$message = sprintf('Roll back %s to snapshot #%d', $relativeFilePath, $snapshotId) . $this->labelSuffix($userId, $commitHash);
 			$commitResult = $this->runGit($repositoryPath, ['commit', '-m', $message]);
 			if (!$commitResult['success']) {
 				$this->logger->info(sprintf('git commit did not succeed during rollback: %s', $commitResult['output']));
@@ -1065,6 +1073,229 @@ class VcsService {
 				'message' => sprintf('Successfully rolled back %s to the selected snapshot.', $relativeFilePath),
 			];
 		});
+	}
+
+	/**
+	 * Names the commit behind snapshot $snapshotId, or renames it if it already has a
+	 * label. A label names the whole commit, so it shows on every file's snapshot recorded
+	 * with that commit, and is backed by an annotated git tag: its ref name is
+	 * labelTagName($label) and its message is the label itself. Labels are unique per
+	 * user by that ref name.
+	 *
+	 * The new tag is written before the row and the old one removed only after it, so a
+	 * failure at any step leaves the previous label in place in both git and the database.
+	 *
+	 * @return array{success: bool, message: string, label?: string, tagName?: string}
+	 */
+	public function setSnapshotLabel(string $repositoryPath, int $snapshotId, string $label, string $userId): array {
+		$tagMapper = $this->tagMapper;
+		if ($tagMapper === null) {
+			return ['success' => false, 'message' => 'Named snapshots are not available.'];
+		}
+
+		$label = trim((string)preg_replace('/\s+/u', ' ', $label));
+		if ($label === '') {
+			return ['success' => false, 'message' => 'A label is required.'];
+		}
+		if (mb_strlen($label) > self::MAX_LABEL_LENGTH) {
+			return ['success' => false, 'message' => sprintf('A label can be at most %d characters long.', self::MAX_LABEL_LENGTH)];
+		}
+
+		$commitHash = $this->labelTargetCommit($repositoryPath, $snapshotId, $userId);
+		if (is_array($commitHash)) {
+			return $commitHash;
+		}
+
+		return $this->withRepositoryLock($repositoryPath, function () use ($tagMapper, $repositoryPath, $label, $commitHash, $userId): array {
+			$tagName = $this->labelTagName($repositoryPath, $label);
+			if ($tagName === null) {
+				return ['success' => false, 'message' => 'A label needs at least one letter or number.'];
+			}
+
+			$clash = $tagMapper->findByTagName($userId, $tagName);
+			if ($clash !== null && $clash->getCommitHash() !== $commitHash) {
+				return ['success' => false, 'message' => sprintf('You already have a snapshot named "%s".', $clash->getLabel())];
+			}
+
+			$existing = $tagMapper->findForCommit($userId, $commitHash);
+			if ($existing !== null && $existing->getLabel() === $label && $existing->getTagName() === $tagName) {
+				return ['success' => true, 'message' => sprintf('This snapshot is already named "%s".', $label), 'label' => $label, 'tagName' => $tagName];
+			}
+
+			// -f: no row uses $tagName for another commit (checked above), so a ref of that
+			// name is either this commit's own tag being relabelled or a stray left behind
+			// by an earlier failure, and is safe to replace.
+			$tagResult = $this->runGit($repositoryPath, ['tag', '-a', '-f', '-m', $label, $tagName, $commitHash]);
+			if (!$tagResult['success']) {
+				$this->logger->warning(sprintf('git tag failed while naming a snapshot: %s', $tagResult['output']));
+				return ['success' => false, 'message' => sprintf('Failed to name the snapshot: %s', $this->summariseGitOutput($tagResult['output']))];
+			}
+
+			$previousTagName = $existing?->getTagName();
+			try {
+				if ($existing !== null) {
+					$existing->setLabel($label);
+					$existing->setTagName($tagName);
+					$tagMapper->update($existing);
+				} else {
+					$tag = new Tag();
+					$tag->setUserId($userId);
+					$tag->setCommitHash($commitHash);
+					$tag->setLabel($label);
+					$tag->setTagName($tagName);
+					$tag->setCreatedAt($this->timeFactory->getTime());
+					$tagMapper->insert($tag);
+				}
+			} catch (\Throwable $e) {
+				$this->logger->error(sprintf('Failed to save the label of commit %s: %s', $commitHash, $e->getMessage()), ['exception' => $e]);
+				if ($previousTagName !== $tagName) {
+					$this->deleteGitTag($repositoryPath, $tagName);
+				}
+				return ['success' => false, 'message' => 'Failed to save the label.'];
+			}
+
+			if ($previousTagName !== null && $previousTagName !== $tagName) {
+				$this->deleteGitTag($repositoryPath, $previousTagName);
+			}
+
+			$this->logger->info(sprintf('Named commit %s "%s" (tag %s)', $commitHash, $label, $tagName));
+			return [
+				'success' => true,
+				'message' => sprintf('Named this snapshot "%s".', $label),
+				'label' => $label,
+				'tagName' => $tagName,
+			];
+		});
+	}
+
+	/**
+	 * Removes the label from the commit behind snapshot $snapshotId: its git tag, then its
+	 * row. A tag already missing from git doesn't stop the row from going.
+	 * @return array{success: bool, message: string}
+	 */
+	public function removeSnapshotLabel(string $repositoryPath, int $snapshotId, string $userId): array {
+		$tagMapper = $this->tagMapper;
+		if ($tagMapper === null) {
+			return ['success' => false, 'message' => 'Named snapshots are not available.'];
+		}
+
+		$commitHash = $this->labelTargetCommit($repositoryPath, $snapshotId, $userId);
+		if (is_array($commitHash)) {
+			return $commitHash;
+		}
+
+		return $this->withRepositoryLock($repositoryPath, function () use ($tagMapper, $repositoryPath, $commitHash, $userId): array {
+			$existing = $tagMapper->findForCommit($userId, $commitHash);
+			if ($existing === null) {
+				return ['success' => false, 'message' => 'This snapshot has no label.'];
+			}
+
+			if (!$this->deleteGitTag($repositoryPath, $existing->getTagName())) {
+				return ['success' => false, 'message' => 'Failed to remove the label.'];
+			}
+
+			$tagMapper->delete($existing);
+
+			$this->logger->info(sprintf('Removed the label "%s" from commit %s', $existing->getLabel(), $commitHash));
+			return ['success' => true, 'message' => sprintf('Removed the label "%s".', $existing->getLabel())];
+		});
+	}
+
+	/**
+	 * Each labelled commit of the user mapped to its label, for annotating snapshot lists.
+	 * @return array<string, string>
+	 */
+	public function getLabelsByCommit(string $userId): array {
+		if ($this->tagMapper === null) {
+			return [];
+		}
+
+		return array_map(static fn (Tag $tag): string => $tag->getLabel(), $this->tagMapper->findAllForUser($userId));
+	}
+
+	/**
+	 * The commit a label for snapshot $snapshotId would name, or an error result. The
+	 * snapshot is looked up scoped to $userId, which is also the ownership check.
+	 * @return string|array{success: false, message: string}
+	 */
+	private function labelTargetCommit(string $repositoryPath, int $snapshotId, string $userId): string|array {
+		if (!is_dir($repositoryPath) || !$this->hasRepository($repositoryPath)) {
+			return ['success' => false, 'message' => 'Repository has not been initialized yet.'];
+		}
+
+		try {
+			$snapshot = $this->snapshotMapper->find($snapshotId, $userId);
+		} catch (DoesNotExistException) {
+			return ['success' => false, 'message' => 'Snapshot not found.'];
+		}
+
+		$commitHash = trim($snapshot->getCommitHash());
+		if (!$this->isCommitHash($commitHash)) {
+			return ['success' => false, 'message' => 'Snapshot has no associated commit to name.'];
+		}
+
+		return $commitHash;
+	}
+
+	/**
+	 * The git tag name for $label, or null if it has none. Lower-cased, so two labels that
+	 * differ only in case can't become refs that collide on a case-insensitive filesystem
+	 * (an extracted export on macOS or Windows). Whitespace and every character git
+	 * forbids in a ref become "-"; a leading "-" or ".", a trailing "." or ".lock", "..",
+	 * "@{" and a bare "@" are removed. git check-ref-format has the final say.
+	 */
+	public function labelTagName(string $repositoryPath, string $label): ?string {
+		$slug = mb_strtolower($label);
+		$slug = (string)preg_replace('/[\s\x00-\x1f\x7f~^:?*\[\\\\\/]+/u', '-', $slug);
+		$slug = str_replace('@{', '-', $slug);
+		$slug = (string)preg_replace('/\.{2,}/', '.', $slug);
+		$slug = (string)preg_replace('/-{2,}/', '-', $slug);
+		do {
+			$before = $slug;
+			$slug = trim($slug, '-.');
+			if (str_ends_with($slug, '.lock')) {
+				$slug = substr($slug, 0, -strlen('.lock'));
+			}
+		} while ($slug !== $before);
+
+		if ($slug === '' || preg_match('/[\p{L}\p{N}]/u', $slug) !== 1) {
+			return null;
+		}
+
+		$check = $this->runGit($repositoryPath, ['check-ref-format', 'refs/tags/' . $slug]);
+
+		return $check['success'] ? $slug : null;
+	}
+
+	/**
+	 * Deletes the tag $tagName, if it exists. Returns false only if it exists and could
+	 * not be deleted.
+	 */
+	private function deleteGitTag(string $repositoryPath, string $tagName): bool {
+		$exists = $this->runGit($repositoryPath, ['rev-parse', '--verify', '--quiet', 'refs/tags/' . $tagName]);
+		if (!$exists['success']) {
+			return true;
+		}
+
+		$result = $this->runGit($repositoryPath, ['tag', '-d', $tagName]);
+		if (!$result['success']) {
+			$this->logger->warning(sprintf('git tag -d %s failed: %s', $tagName, $result['output']));
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * ' ("<label>")' when $commitHash has a label, for rollback commit messages.
+	 */
+	private function labelSuffix(string $userId, string $commitHash): string {
+		if ($this->tagMapper === null || !$this->isCommitHash(trim($commitHash))) {
+			return '';
+		}
+		$tag = $this->tagMapper->findForCommit($userId, trim($commitHash));
+
+		return $tag === null ? '' : sprintf(' ("%s")', $tag->getLabel());
 	}
 
 	/**
@@ -1152,8 +1383,9 @@ class VcsService {
 		}
 
 		$label = $this->directoryLabel($directory);
+		$labelSuffix = $this->labelSuffix($userId, $plan['anchorCommitHash']);
 
-		return $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $plan, $label, $snapshotId, $userId): array {
+		return $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $plan, $label, $labelSuffix, $snapshotId, $userId): array {
 			foreach ($plan['groups'] as $commitHash => $paths) {
 				$checkoutResult = $this->runGit($repositoryPath, array_merge(['checkout', (string)$commitHash, '--'], $this->literalPathspecs($paths)));
 				if (!$checkoutResult['success']) {
@@ -1179,7 +1411,7 @@ class VcsService {
 				? array_values(array_filter(explode("\0", $changedResult['output']), static fn (string $path): bool => $path !== ''))
 				: $allPaths;
 
-			$message = sprintf('Roll back %s to snapshot #%d', $label, $snapshotId);
+			$message = sprintf('Roll back %s to snapshot #%d', $label, $snapshotId) . $labelSuffix;
 			$commitResult = $this->runGit($repositoryPath, ['commit', '-m', $message]);
 			if (!$commitResult['success']) {
 				$this->logger->info(sprintf('git commit did not succeed during folder rollback: %s', $commitResult['output']));
@@ -1249,10 +1481,10 @@ class VcsService {
 	 * order (`created_at DESC, id DESC`). Each file - identified by file id, or by path
 	 * for legacy rows without one - is restored to its first snapshot at or after that
 	 * position, i.e. its newest one at or before the chosen moment.
-	 * @return array{success: bool, message: string, groups: array<string, list<string>>, targets: array<string, Snapshot>, skippedRenamed: list<string>}
+	 * @return array{success: bool, message: string, groups: array<string, list<string>>, targets: array<string, Snapshot>, skippedRenamed: list<string>, anchorCommitHash: string}
 	 */
 	private function planDirectoryRollback(string $directory, int $snapshotId, string $userId): array {
-		$empty = ['groups' => [], 'targets' => [], 'skippedRenamed' => []];
+		$empty = ['groups' => [], 'targets' => [], 'skippedRenamed' => [], 'anchorCommitHash' => ''];
 		$snapshots = array_values($this->allSnapshotsForUser($userId));
 
 		$anchorIndex = null;
@@ -1343,6 +1575,7 @@ class VcsService {
 			'groups' => $groups,
 			'targets' => $targets,
 			'skippedRenamed' => $skippedRenamed,
+			'anchorCommitHash' => trim($snapshots[$anchorIndex]->getCommitHash()),
 		];
 	}
 
@@ -2005,6 +2238,8 @@ class VcsService {
 			}
 
 			$this->snapshotMapper->deleteAllForUser($userId);
+			// The git tags went with the Git directory; their rows go with them.
+			$this->tagMapper?->deleteAllForUser($userId);
 			$this->invalidateSnapshotCache();
 
 			$this->logger->info(sprintf('Deleted all Git history for user %s', $userId));
@@ -2078,7 +2313,7 @@ class VcsService {
 		try {
 			$split = $this->withRepositoryLock(
 				$repositoryPath,
-				fn (): array => $this->splitDirectoryHistory($repositoryPath, $relativeDirectory, $workDirectory, $exportRepository),
+				fn (): array => $this->splitDirectoryHistory($repositoryPath, $relativeDirectory, $workDirectory, $exportRepository, $userId),
 			);
 			if (!$split['success']) {
 				return $split;
@@ -2127,10 +2362,11 @@ class VcsService {
 	 * commit where the folder doesn't exist (it was deleted) gets git's empty tree.
 	 * `repack -a -d` then copies in only the objects the new history reaches, and the
 	 * alternates file is removed, so nothing from outside the folder is left behind.
+	 * Before that, the user's named snapshots are carried over (see exportTags()).
 	 *
 	 * @return array{success: bool, message: string}
 	 */
-	private function splitDirectoryHistory(string $repositoryPath, string $relativeDirectory, string $workDirectory, string $exportRepository): array {
+	private function splitDirectoryHistory(string $repositoryPath, string $relativeDirectory, string $workDirectory, string $exportRepository, string $userId): array {
 		$revListArgs = ['rev-list', '--reverse', 'HEAD'];
 		if ($relativeDirectory !== '') {
 			$revListArgs = array_merge($revListArgs, ['--', $this->literalPathspec($relativeDirectory)]);
@@ -2178,6 +2414,9 @@ class VcsService {
 		$commitObjectPath = $workDirectory . '/commit';
 		$parent = null;
 		$parentTree = $emptyTree;
+		// Each original commit mapped to the replayed commit holding the folder as it was
+		// right after it, for carrying tags over.
+		$replayed = [];
 		foreach ($commits as $commit) {
 			// A trailing slash makes `<commit>:<path>/` resolve only a directory, so a
 			// file that once had the folder's name never counts as the folder.
@@ -2188,6 +2427,10 @@ class VcsService {
 				$tree = $emptyTree;
 			}
 			if ($tree === $parentTree) {
+				// Dropped: the folder is exactly as the previous replayed commit left it.
+				if ($parent !== null) {
+					$replayed[$commit] = $parent;
+				}
 				continue;
 			}
 
@@ -2210,6 +2453,7 @@ class VcsService {
 
 			$parent = $newCommit;
 			$parentTree = $tree;
+			$replayed[$commit] = $newCommit;
 		}
 
 		if ($parent === null) {
@@ -2218,6 +2462,11 @@ class VcsService {
 
 		if ($this->treeSize($exportGitDirectory, $parentTree) > self::MAX_EXPORT_SIZE) {
 			return ['success' => false, 'message' => $this->exportTooLargeMessage()];
+		}
+
+		$tags = $this->exportTags($repositoryPath, $exportGitDirectory, $workDirectory, $replayed, $userId);
+		if (!$tags['success']) {
+			return $tags;
 		}
 
 		// No reflog: it would record the server's own user and host name. symbolic-ref
@@ -2240,6 +2489,81 @@ class VcsService {
 		}
 
 		return ['success' => true, 'message' => 'History split.'];
+	}
+
+	/**
+	 * Recreates in the export each of the user's tags whose commit is part of the folder's
+	 * history, pointing at the replayed commit instead. Like the commits, the raw tag
+	 * object - tagger, date and message - is kept byte for byte with only its `object`
+	 * line replaced, and written with `hash-object`. A tag on a commit that never touched
+	 * the folder is left out. A tag missing from git, or no longer on the commit its row
+	 * names, is skipped rather than failing the export.
+	 *
+	 * @param array<string, string> $replayed Original commit => replayed commit.
+	 * @return array{success: bool, message: string}
+	 */
+	private function exportTags(string $repositoryPath, string $exportGitDirectory, string $workDirectory, array $replayed, string $userId): array {
+		if ($this->tagMapper === null || $replayed === []) {
+			return ['success' => true, 'message' => 'No tags to export.'];
+		}
+
+		$tagObjectPath = $workDirectory . '/tag';
+		foreach ($this->tagMapper->findAllForUser($userId) as $commitHash => $tag) {
+			$target = $replayed[$commitHash] ?? null;
+			if ($target === null) {
+				continue;
+			}
+
+			$ref = 'refs/tags/' . $tag->getTagName();
+			$raw = $this->runGit($repositoryPath, ['cat-file', 'tag', $ref]);
+			if (!$raw['success'] || !isset($raw['stdout'])) {
+				$this->logger->info(sprintf('Tag %s is missing from git; leaving it out of the export.', $tag->getTagName()));
+				continue;
+			}
+
+			$rewritten = $this->rewriteTagObject($raw['stdout'], $commitHash, $target);
+			if ($rewritten === null) {
+				$this->logger->info(sprintf('Tag %s no longer points at commit %s; leaving it out of the export.', $tag->getTagName(), $commitHash));
+				continue;
+			}
+
+			if (@file_put_contents($tagObjectPath, $rewritten) === false) {
+				return ['success' => false, 'message' => 'Failed to prepare the export.'];
+			}
+
+			$written = $this->runGitIn($exportGitDirectory, null, ['hash-object', '-t', 'tag', '-w', $tagObjectPath]);
+			$newTag = trim(explode("\n", $written['stdout'] ?? $written['output'], 2)[0]);
+			if (!$written['success'] || !$this->isCommitHash($newTag)) {
+				$this->logger->warning(sprintf('git hash-object failed for tag %s: %s', $tag->getTagName(), $written['output']));
+				return ['success' => false, 'message' => sprintf('Failed to write the exported history: %s', $this->summariseGitOutput($written['output']))];
+			}
+
+			$update = $this->runGitIn($exportGitDirectory, null, ['-c', 'core.logAllRefUpdates=false', 'update-ref', $ref, $newTag]);
+			if (!$update['success']) {
+				$this->logger->warning(sprintf('git update-ref failed for tag %s: %s', $tag->getTagName(), $update['output']));
+				return ['success' => false, 'message' => sprintf('Failed to write the exported history: %s', $this->summariseGitOutput($update['output']))];
+			}
+		}
+
+		return ['success' => true, 'message' => 'Tags exported.'];
+	}
+
+	/**
+	 * A raw annotated tag object with its `object` line changed from $from to $to, or null
+	 * if it doesn't point at commit $from. Everything else is kept exactly.
+	 */
+	private function rewriteTagObject(string $raw, string $from, string $to): ?string {
+		$separator = strpos($raw, "\n\n");
+		$header = $separator === false ? $raw : substr($raw, 0, $separator);
+		$body = $separator === false ? '' : substr($raw, $separator);
+
+		$lines = explode("\n", $header);
+		if (($lines[0] ?? '') !== 'object ' . $from || ($lines[1] ?? '') !== 'type commit') {
+			return null;
+		}
+		$lines[0] = 'object ' . $to;
+
+		return implode("\n", $lines) . $body;
 	}
 
 	/**

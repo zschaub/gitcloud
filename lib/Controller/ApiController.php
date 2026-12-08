@@ -714,7 +714,7 @@ class ApiController extends OCSController {
 	 * Returns the snapshot history for a single file, newest first.
 	 *
 	 * @param string $filePath File path, relative to the user's storage, to fetch snapshots for.
-	 * @return DataResponse<Http::STATUS_OK, array{status: string, binary: bool, snapshots: list<array{id: int, commitHash: string, message: string, status: string, createdAt: int, parentSnapshotId: int|null}>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, binary: bool, snapshots: list<array{id: int, commitHash: string, message: string, status: string, createdAt: int, parentSnapshotId: int|null, label: string|null}>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
 	 *
 	 * 200: Snapshots retrieved.
 	 * 400: Missing file path, or the file could not be resolved.
@@ -780,6 +780,7 @@ class ApiController extends OCSController {
 		// failing just because it can't be resolved.
 		$repositoryPath = $this->vcsService->resolveRepositoryPath($userFolder);
 		$binary = $repositoryPath !== false && $this->vcsService->isBinaryFile($repositoryPath, $snapshots);
+		$labels = $this->vcsService->getLabelsByCommit($userId);
 
 		return new DataResponse(
 			[
@@ -792,6 +793,7 @@ class ApiController extends OCSController {
 					'status' => $snapshot->getStatus(),
 					'createdAt' => $snapshot->getCreatedAt(),
 					'parentSnapshotId' => $snapshot->getParentSnapshotId(),
+					'label' => $labels[trim($snapshot->getCommitHash())] ?? null,
 				], $snapshots),
 			],
 			Http::STATUS_OK,
@@ -1200,12 +1202,114 @@ class ApiController extends OCSController {
 	}
 
 	/**
+	 * Names the commit behind a snapshot, or renames it if it already has a label. A label
+	 * names the whole commit, so every file's snapshot from that commit shows it. It is
+	 * backed by an annotated git tag.
+	 *
+	 * @param int $snapshotId ID of a snapshot recorded with the commit to name.
+	 * @param string $label The name to give it.
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, message: string, label: string, tagName: string}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 *
+	 * 200: Snapshot named.
+	 * 400: Missing or invalid data, or the label could not be saved.
+	 * 401: No user is logged in.
+	 */
+	#[NoAdminRequired]
+	#[ApiRoute(verb: 'POST', url: '/snapshot-label')]
+	public function setSnapshotLabel(int $snapshotId = 0, string $label = ''): DataResponse {
+		if ($snapshotId <= 0 || trim($label) === '') {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => 'Missing snapshot ID or label.',
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		$userFolder = $this->getUserFolderOrErrorResponse();
+		if ($userFolder instanceof DataResponse) {
+			return $userFolder;
+		}
+
+		$repositoryPath = $this->getRepositoryPathOrErrorResponse($userFolder);
+		if ($repositoryPath instanceof DataResponse) {
+			return $repositoryPath;
+		}
+
+		$result = $this->vcsService->setSnapshotLabel($repositoryPath, $snapshotId, $label, $this->userSession->getUser()->getUID());
+		if (!$result['success']) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => $result['message'],
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		return new DataResponse(
+			[
+				'status' => 'success',
+				'message' => $result['message'],
+				'label' => $result['label'] ?? '',
+				'tagName' => $result['tagName'] ?? '',
+			],
+			Http::STATUS_OK,
+		);
+	}
+
+	/**
+	 * Removes the label from the commit behind a snapshot, and its git tag.
+	 *
+	 * @param int $snapshotId ID of a snapshot recorded with the labelled commit.
+	 * @return DataResponse<Http::STATUS_OK|Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 *
+	 * 200: Label removed.
+	 * 400: Missing snapshot ID, or the label could not be removed.
+	 * 401: No user is logged in.
+	 */
+	#[NoAdminRequired]
+	#[ApiRoute(verb: 'POST', url: '/snapshot-label/delete')]
+	public function removeSnapshotLabel(int $snapshotId = 0): DataResponse {
+		if ($snapshotId <= 0) {
+			return new DataResponse(
+				[
+					'status' => 'error',
+					'message' => 'Missing snapshot ID.',
+				],
+				Http::STATUS_BAD_REQUEST,
+			);
+		}
+
+		$userFolder = $this->getUserFolderOrErrorResponse();
+		if ($userFolder instanceof DataResponse) {
+			return $userFolder;
+		}
+
+		$repositoryPath = $this->getRepositoryPathOrErrorResponse($userFolder);
+		if ($repositoryPath instanceof DataResponse) {
+			return $repositoryPath;
+		}
+
+		$result = $this->vcsService->removeSnapshotLabel($repositoryPath, $snapshotId, $this->userSession->getUser()->getUID());
+
+		return new DataResponse(
+			[
+				'status' => $result['success'] ? 'success' : 'error',
+				'message' => $result['message'],
+			],
+			$result['success'] ? Http::STATUS_OK : Http::STATUS_BAD_REQUEST,
+		);
+	}
+
+	/**
 	 * Returns the merged snapshot timeline of every file in a folder, newest first, for
 	 * the folder rollback drawer. Subfolders are included, except at the repository root
 	 * ("/"), where only top-level files are.
 	 *
 	 * @param string $directory Directory path, as returned by GET /directories.
-	 * @return DataResponse<Http::STATUS_OK, array{status: string, snapshots: list<array{id: int, filePath: string, commitHash: string, message: string, status: string, createdAt: int, parentSnapshotId: int|null}>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
+	 * @return DataResponse<Http::STATUS_OK, array{status: string, snapshots: list<array{id: int, filePath: string, commitHash: string, message: string, status: string, createdAt: int, parentSnapshotId: int|null, label: string|null}>}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED, array{status: string, message: string}, array{}>
 	 *
 	 * 200: Snapshots retrieved.
 	 * 400: Missing directory path.
@@ -1229,6 +1333,8 @@ class ApiController extends OCSController {
 			return $userId;
 		}
 
+		$labels = $this->vcsService->getLabelsByCommit($userId);
+
 		return new DataResponse(
 			[
 				'status' => 'success',
@@ -1240,6 +1346,7 @@ class ApiController extends OCSController {
 					'status' => $snapshot->getStatus(),
 					'createdAt' => $snapshot->getCreatedAt(),
 					'parentSnapshotId' => $snapshot->getParentSnapshotId(),
+					'label' => $labels[trim($snapshot->getCommitHash())] ?? null,
 				], $this->vcsService->getDirectorySnapshots($userId, $directory)),
 			],
 			Http::STATUS_OK,

@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Named snapshots** (Phase 4 "Named snapshots / tags"). Any snapshot can be given a name such as "v1 final", which is shown as a badge in a file's History (dashboard drawer and Files sidebar tab) and in the folder rollback timeline.
+  - **Where:** a **Name snapshot** button on each snapshot opens a small dialog. A named snapshot's button reads **Rename snapshot**, and its dialog also has **Remove label**. The rollback confirmations name the label too, and so does the rollback's own commit message, e.g. `Roll back a.txt to snapshot #12 ("v1 final")`.
+  - **A name belongs to a whole commit**, not to one file's snapshot row. A folder commit covers many files, and a git tag points at a commit, so every file's snapshot from that commit shows the name. Names are stored in a new `gitcloud_tags` table (`user_id`, `commit_hash`, `label`, `tag_name`, `created_at`), not as a column on `gitcloud_snapshots`, with a unique index on each of (`user_id`, `commit_hash`) and (`user_id`, `tag_name`). A commit has at most one name.
+  - **Each name is a real annotated git tag.** The ref name is a lower-cased slug of the label (`v1 final` → `refs/tags/v1-final`): whitespace and every character git forbids in a ref become `-`, `..` and `@{` are removed, as are a leading `-` or `.` and a trailing `.` or `.lock`, and `git check-ref-format` has the final say. Lower-casing means two names that differ only in case can't become refs that collide on a case-insensitive filesystem. The full label is the tag message. A label is at most 100 characters (`VcsService::MAX_LABEL_LENGTH`) and needs at least one letter or number. Names are unique per user by slug: naming a second commit `V1-Final` is refused with "You already have a snapshot named "v1 final"."
+  - **Renaming** writes the new tag first (`git tag -a -f`), then the row, and only then deletes the old tag, so a failure at any step leaves the previous name in place in both git and the database. If saving the row fails, the new tag is deleted again. **Removing** deletes the tag and then the row; a tag already missing from git doesn't block removing the row. Both run under the repository lock.
+  - `runGit()` now sets up the git identity for `tag` as well as `commit`, since an annotated tag records a tagger.
+  - **Download with history keeps the names.** While replaying the folder's commits, the export maps every original commit to the replayed commit holding the folder as it was right after it. Each of the user's tags on one of those commits is then recreated: its raw tag object is read with `cat-file tag`, only the `object` line is changed, and it is written with `hash-object -t tag -w` and `update-ref` (reflog off), the same no-stdin, no-environment approach as the commits. Tagger, date and message are kept byte for byte. Tags on commits that never touched the folder are left out, and a tag missing from git is skipped rather than failing the export. `repack -a -d` then includes the tag objects.
+  - **Delete history** also deletes the user's tag rows; the tags themselves go with the Git directory. **Stop tracking** leaves names alone, since the commit still exists.
+  - **Backend:** `POST /apps/gitcloud/snapshot-label` (`snapshotId`, `label`) names or renames, and `POST /apps/gitcloud/snapshot-label/delete` (`snapshotId`) removes. Both look up the snapshot scoped to the logged-in user, which is also the ownership check. `GET /snapshots` and `GET /directory-snapshots` now include `label` (`string|null`) on every snapshot, from one query per request (`VcsService::getLabelsByCommit()`). New `Tag` entity and `TagMapper`, and migration `Version000500Date20261208120000`. `TagMapper` is a new optional trailing `VcsService` constructor argument, like `IDateTimeZone` in 0.4.0. `composer openapi` was re-run; the diff is additive.
+  - **Frontend:** a new `SnapshotLabelDialog.vue`, shared by `FileHistoryTimeline.vue` and `DirectoryRollbackPanel.vue`. It focuses the name field when it opens (NcDialog doesn't), and Enter saves. The timeline reports the label dialog through `confirmOpenChange` as well as the rollback confirm, and the folder drawer checks both, so the drawers' Escape and focus-trap handling still stand down while either dialog is open, and focus returns to the drawer when it closes (the `#GC-Phase3-Bug-18` behaviour). Long names are ellipsized in the badge, with the full name as its tooltip.
+
+### Changed
+
+- `VcsService::withRepositoryLock()` is now generic over the operation's result, so results with extra fields (folder rollback's `restoredPaths`, the label's `tagName`) type-check. That surfaced `commitChanges()` passing on `ensureRepository()`'s result, whose `message` is optional. It now always returns a message, the same way `deleteHistory()` already did. Psalm reports two fewer findings than before.
+
+Covered by 17 new test methods (27 test runs, since the slug test has 10 data cases), and 3 updated:
+- `VcsServiceTest`, using real git against a temporary repository:
+  - Naming creates an annotated `refs/tags/v1-final` on the snapshot's commit, with the label as its message.
+  - Renaming moves the tag. A rename to a label with the same slug rewrites the tag message in place.
+  - A slug already used on another commit is refused, and the existing tag is left alone. So are an empty label, one over 100 characters, one with no letter or number, another user's snapshot, and a missing one.
+  - Ten slug cases: spaces, case, forbidden characters, `..`, a leading `-.`, a trailing `.lock`, `@{`, unicode, only punctuation, and a bare `@`.
+  - Removing deletes the tag and the row, and still removes the row when the tag is already gone.
+  - A held repository lock gives `REPOSITORY_BUSY_MESSAGE`.
+  - A rollback to a named snapshot names it in the commit message.
+  - **Delete history** clears the tag rows.
+  - The export carries a folder's tags onto the replayed commits, annotated, with tagger, date and message unchanged, `fsck --strict` clean, and no tag from another folder. The static-git export test now includes a tag too.
+- `ApiTest`: both label routes on success and on service errors, missing parameters, no user logged in, and `label` in both snapshot lists.
+
+The full PHPUnit suite, **309 tests, 988 assertions** (up from 282/889), passes on all three servers as `www-data` (`master-stable33-1`, `master-stable34-1`, `master-stable35-1`), each md5-checked against the host first. The static-git export test ran on all three. `composer lint`, `composer cs:check`, `npm run lint`, `npm run typecheck`, `npm run stylelint` and a clean `vite build` all pass, with only the existing `v-html` warnings. Psalm, run in the stable33 container on this change and on the previous code, reports nothing new apart from findings caused by OCP classes missing in that container's Psalm setup (the same kind `SnapshotMapper` already produces) and the usual unused-route-parameter false positive.
+
+### Manual verification
+
+- **Named snapshots** (checked): name, rename and remove a label from the History drawer, the Files sidebar tab and the folder rollback timeline, in light and dark theme. Check that a folder commit's name shows on every file from it, that a duplicate name shows the error in the dialog, and that Escape closes only the dialog, not the drawer behind it. Then download a named folder with history and check `git tag -n` and `git show v1-final` in the extracted repository.
+
 ## [0.4.0] - 2026-12-07
 
 Two new Phase 4 features: downloading a folder with its own Git history, and a GitCloud history tab in the Files app's sidebar. This release combines the work drafted as 0.3.6 and 0.3.7, which were never released. It is a minor version bump because both are new features.
