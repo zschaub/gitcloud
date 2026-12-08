@@ -9,8 +9,13 @@
 #   2. checks each container sees exactly the host's files (md5) and restarts it
 #      if the bind mount is serving stale code (see AGENTS.md);
 #   3. runs `occ upgrade` when appinfo/info.xml's version differs from the
-#      installed one (this is what runs new migrations and repair steps), or a
-#      disable/enable cycle with --force when the version is unchanged.
+#      installed one (this runs new migrations and repair steps), or a
+#      disable/enable cycle with --force when the version is unchanged;
+#   4. runs `occ migrations:migrate gitcloud` for any migration not yet
+#      executed. Between releases <version> stays at the last release (see
+#      .github/workflows/release.yml), so a new migration added during
+#      development would otherwise never run. Repair steps only run on a
+#      version change, so bump <version> locally if you need to test one.
 #
 # Usage: build/dev-deploy.sh [--no-build] [--restart] [--force] [33 34 35 ...]
 #   --no-build  skip npm run build (PHP-only changes)
@@ -35,7 +40,7 @@ for arg in "$@"; do
 		--no-build) build=0 ;;
 		--restart) restart=1 ;;
 		--force) force=1 ;;
-		-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		-h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		[0-9][0-9]) majors+=("$arg") ;;
 		*) echo "Unknown argument: $arg" >&2; exit 2 ;;
 	esac
@@ -138,6 +143,17 @@ for major in "${majors[@]}"; do
 		fi
 	else
 		echo "  already at $app_version"
+	fi
+
+	pending=$(occ "$container" migrations:status gitcloud 2>/dev/null \
+		| sed -n 's/.*Pending Migrations:[[:space:]]*//p' | head -n1 || true)
+	if [[ -n "$pending" && "$pending" != "None" ]]; then
+		echo "  running pending migrations: $pending"
+		if ! occ "$container" migrations:migrate gitcloud; then
+			echo "  ! occ migrations:migrate gitcloud failed; see the output above." >&2
+			failed+=("$container")
+			continue
+		fi
 	fi
 
 	now=$(occ "$container" config:app:get gitcloud installed_version 2>/dev/null \
