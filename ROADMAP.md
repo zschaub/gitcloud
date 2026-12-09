@@ -93,6 +93,32 @@ All nine of the 2026-09-13 code review's known bugs, all eleven of the 2026-09-1
   - **Follow-ups:** exporting a *selection of files*, which needs each commit's tree built with `read-tree --empty` / `update-index --cacheinfo` / `write-tree`; and exporting the folder as it was at an earlier snapshot. The history split is the step Phase 5's R2 reuses to link an existing folder to a remote.
 - **`occ` commands** — `gitcloud:status <user>` and `gitcloud:repair` (re-sync snapshot rows with git), later `gitcloud:prune` (with retention controls) and remote push/pull (with Phase 5).
 
+### Visibility: seeing GitCloud state without opening the app
+
+Three related items. They need the same groundwork, so do that first:
+- **Groundwork: a per-directory summary.** For each tracked folder, `VcsService` returns counts of modified, uncommitted (new) and deleted files, plus the last commit's time and message. Today these come from different places: `getDirectoryStatus()`, `getFileStatuses()` and the snapshot rows. The dashboard, the Files-app badges and the Nextcloud Dashboard widget would all use this summary, so their numbers always agree.
+- **Groundwork: deep links into the dashboard.** `App.vue` keeps the selected folder only in memory (`selectedDirectory`). Support `?dir=<path>` (and `&file=<path>` to open that file's History drawer) so the Files app and the Dashboard widget can link straight to a folder's Directory Detail.
+
+- **Git status in the Files app** — 🔍 *not started.* A small badge next to each file in the Files app: **Modified**, **New** (uncommitted, in a tracked folder) or nothing when the file is committed and unchanged. A tracked folder gets a badge too when something inside it has changed. Clicking a badge opens the file's **GitCloud** sidebar tab (or, for a folder, its Directory Detail).
+  - **Proposed approach:** a Sabre DAV plugin, registered through `info.xml`'s `<sabre><plugins>` like `files_versions` does, adds an `nc:gitcloud-status` property to PROPFIND responses. The frontend asks for it with `registerDavProperty()`, so the status arrives with the folder listing and needs no extra request. The badge is an inline file action (`inline: () => true`, `displayName()` returns the status), the same way the Files app shows "Shared".
+  - **Performance:** the Files app sends a PROPFIND every time a folder is opened. Run one `git status --porcelain -z -- :(literal)<dir>` per listed folder and memoize it for the request. Check the snapshot table first, so a folder with no tracked files never runs git. Files on received shares, group folders and external storage get no property.
+  - **Keeping badges current:** after a commit or rollback, the Files-app action and the sidebar tab emit `files:node:updated` for the affected nodes so their badges refresh.
+  - **Not decided:** whether a committed, unchanged file gets a quiet "✓ tracked" badge or nothing. Nothing is less cluttered. A tick makes it obvious which files GitCloud protects.
+  - **Possible follow-up:** a **GitCloud changes** view in the Files navigation (`registerView()`) that lists every modified or uncommitted file across all tracked folders.
+  - **Check first:** that `registerDavProperty`, inline actions and the `<sabre>` plugin hook behave the same on Nextcloud 33, 34 and 35.
+
+- **Nextcloud Dashboard widget** — 🔍 *not started.* A **GitCloud** widget for Nextcloud's own Dashboard (the home page), separate from the app's dashboard.
+  - **Content:** a "needs attention" list of tracked folders with uncommitted changes, most recently changed first, each reading e.g. "3 modified · 1 new · last commit 2 days ago" and linking to that folder's Directory Detail. When everything is committed, it shows "All changes committed" and the most recent commits. Buttons: **Open GitCloud**.
+  - **How:** `IAPIWidgetV2` plus `IIconWidget`, `IButtonWidget` and `IReloadableWidget`, registered with `IRegistrationContext::registerDashboardWidget()`. A V2 widget is rendered entirely from the items the backend returns, so no extra frontend bundle is needed. Items come from the per-directory summary above.
+  - **Not decided:** one widget, or a second "Recent snapshots" widget. Start with one.
+
+- **Richer, live-updating app dashboard** — 🔍 *not started.* More information on the Overview and Directory Detail, kept up to date without a page reload.
+  - **Stat cards:** replace the single Clean/Modified card with pending-change counts (modified / new / deleted). Add **Last commit** (relative time and message), **Snapshots** (total count), and **History size** (size of the git directory on disk, next to the existing working-tree size).
+  - **Recent activity:** a list of the last ~10 commits: message, files touched, time, whether it was manual or an auto-commit (delete, rename or restore), and the snapshot name if it has one. Clicking one opens its folder or file. This uses the existing snapshot rows.
+  - **Directory list:** each row shows its change counts and last-commit time, so folders that need committing stand out without opening them. Show snapshot names here and in Directory Detail (already a follow-up of **Named snapshots**).
+  - **Live updates:** refresh after every action (some already do), when the tab regains focus, and on a modest interval (e.g. 60 s) while visible. Use the same summary endpoint so a refresh is one request.
+  - **Possibly:** a small commits-per-week sparkline, and a health line showing which git is in use (system or static) with a link to the admin settings if it's missing.
+
 *This phase is tentative — we will refine the feature list based on what users actually need.*
 
 ## 🔭 Phase 5: Remote Git Sync (Planned)
