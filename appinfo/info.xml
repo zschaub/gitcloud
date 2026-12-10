@@ -17,6 +17,7 @@
 - **History and rollback** per file, with a diff of every snapshot and of exactly what a rollback will change, from the dashboard or the Files app's sidebar.
 - **Folder rollback** restores a whole folder to how it looked at an earlier moment, in one step.
 - **Automatic tracking**: deleting, renaming, moving or restoring a tracked file from the trash is committed for you.
+- **Activity stream**: commits, rollbacks and snapshot names show in Nextcloud's Activity app and in each file's Activity tab.
 - **Ignore patterns** keep lock files and temp files out, with an admin list and a per-user list.
 - **Settings**: admins set a file size limit and choose which git binary to use; each user can download or wipe their own history.
 
@@ -55,6 +56,17 @@ Only files in your own personal storage are supported — not group folders, sha
 		<personal>OCA\GitCloud\Settings\Personal</personal>
 		<personal-section>OCA\GitCloud\Settings\PersonalSection</personal-section>
 	</settings>
+	<activity>
+		<settings>
+			<setting>OCA\GitCloud\Activity\Setting</setting>
+		</settings>
+		<filters>
+			<filter>OCA\GitCloud\Activity\Filter</filter>
+		</filters>
+		<providers>
+			<provider>OCA\GitCloud\Activity\Provider</provider>
+		</providers>
+	</activity>
 	<navigations>
 		<navigation>
 			<id>gitcloud</id>

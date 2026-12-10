@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Service;
 
+use OCA\GitCloud\Activity\ActivityPublisher;
 use OCA\GitCloud\Db\Snapshot;
 use OCA\GitCloud\Db\SnapshotMapper;
 use OCA\GitCloud\Db\Tag;
@@ -2280,7 +2281,7 @@ final class VcsServiceTest extends TestCase {
 	 * @param list<Snapshot> $newestFirst
 	 * @param list<Snapshot> $inserted
 	 */
-	private function folderRollbackService(array $newestFirst, array &$inserted): VcsService {
+	private function folderRollbackService(array $newestFirst, array &$inserted, ?ActivityPublisher $activityPublisher = null): VcsService {
 		$logger = $this->createMock(LoggerInterface::class);
 		$timeFactory = $this->createMock(ITimeFactory::class);
 		$timeFactory->method('getTime')->willReturn(1720000100);
@@ -2304,7 +2305,7 @@ final class VcsServiceTest extends TestCase {
 			},
 		);
 
-		return new VcsService($logger, $snapshotMapper, $timeFactory);
+		return new VcsService($logger, $snapshotMapper, $timeFactory, null, null, null, null, $activityPublisher);
 	}
 
 	/**
@@ -2882,7 +2883,7 @@ final class VcsServiceTest extends TestCase {
 	 * @param array<int, Snapshot> $snapshotsById
 	 * @param list<Tag> $tags
 	 */
-	private function labelService(array $snapshotsById, array &$tags): VcsService {
+	private function labelService(array $snapshotsById, array &$tags, ?ActivityPublisher $activityPublisher = null): VcsService {
 		$timeFactory = $this->createMock(ITimeFactory::class);
 		$timeFactory->method('getTime')->willReturn(1720000100);
 
@@ -2904,7 +2905,7 @@ final class VcsServiceTest extends TestCase {
 		});
 		$snapshotMapper->method('insert')->willReturnCallback(static fn (Snapshot $snapshot): Snapshot => $snapshot);
 
-		return new VcsService($this->createMock(LoggerInterface::class), $snapshotMapper, $timeFactory, null, null, null, $this->inMemoryTagMapper($tags));
+		return new VcsService($this->createMock(LoggerInterface::class), $snapshotMapper, $timeFactory, null, null, null, $this->inMemoryTagMapper($tags), $activityPublisher);
 	}
 
 	private function gitOutput(string $args): string {
@@ -3131,5 +3132,200 @@ final class VcsServiceTest extends TestCase {
 			$withoutObject((string)shell_exec('git -C ' . escapeshellarg($exported) . ' cat-file tag docs-v2')),
 		);
 		$this->assertDirectoryDoesNotExist($exported . '/.git/logs');
+	}
+
+	public function testCommitChangesPublishesACommitActivityForTheCommittedFiles(): void {
+		$this->initFolderRollbackRepository();
+		file_put_contents($this->tmpRepoPath . '/a.txt', "a\n");
+		file_put_contents($this->tmpRepoPath . '/b.txt', "b\n");
+		$files = [['path' => 'a.txt', 'fileId' => 10], ['path' => 'b.txt', 'fileId' => 11]];
+
+		$publishedHash = null;
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->expects($this->once())
+			->method('commit')
+			->with('testuser', $files, 'First draft', $this->anything())
+			->willReturnCallback(static function (string $userId, array $files, string $message, string $hash) use (&$publishedHash): void {
+				$publishedHash = $hash;
+			});
+		$inserted = [];
+		$service = $this->folderRollbackService([], $inserted, $publisher);
+
+		$result = $service->commitChanges($this->tmpRepoPath, $files, 'First draft', 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+		$this->assertSame($this->gitOutput('rev-parse HEAD'), $publishedHash);
+	}
+
+	public function testCommitChangesPublishesNothingWhenThereIsNothingToCommit(): void {
+		$this->initFolderRollbackRepository();
+		$commit = $this->commitFiles(['a.txt' => "a\n"], 'first');
+
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->expects($this->never())->method($this->anything());
+		$inserted = [];
+		$service = $this->folderRollbackService([$this->makeSnapshot(1, 'a.txt', $commit, 10)], $inserted, $publisher);
+
+		$result = $service->commitChanges($this->tmpRepoPath, [['path' => 'a.txt', 'fileId' => 10]], 'Again', 'testuser');
+
+		$this->assertFalse($result['success']);
+	}
+
+	public function testCommitChangesPublishesACommitActivityForOnlyTheRelinkedFiles(): void {
+		$this->initFolderRollbackRepository();
+		$commit = $this->commitFiles(['a.txt' => "a\n", 'b.txt' => "b\n"], 'first');
+
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->expects($this->once())
+			->method('commit')
+			->with('testuser', [['path' => 'b.txt', 'fileId' => 11]], 'Track again', $commit);
+		$inserted = [];
+		// a.txt still has GitCloud history; b.txt was untracked and is re-linked.
+		$service = $this->folderRollbackService([$this->makeSnapshot(1, 'a.txt', $commit, 10)], $inserted, $publisher);
+
+		$result = $service->commitChanges($this->tmpRepoPath, [['path' => 'a.txt', 'fileId' => 10], ['path' => 'b.txt', 'fileId' => 11]], 'Track again', 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+	}
+
+	public function testAutoCommitRenamePublishesAnActivityWithTheOldAndNewPath(): void {
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['old.txt' => "a\n"], 'first');
+		rename($this->tmpRepoPath . '/old.txt', $this->tmpRepoPath . '/new.txt');
+
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->expects($this->once())
+			->method('autoCommit')
+			->with('testuser', VcsService::AUTO_COMMIT_RENAME, 10, 'new.txt', 'old.txt');
+		$inserted = [];
+		$service = $this->folderRollbackService([], $inserted, $publisher);
+
+		$result = $service->autoCommitRename($this->tmpRepoPath, 'old.txt', 'new.txt', 10, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+	}
+
+	public function testAutoCommitDeletePublishesAnActivityWithoutAnOldPath(): void {
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['a.txt' => "a\n"], 'first');
+		unlink($this->tmpRepoPath . '/a.txt');
+
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->expects($this->once())
+			->method('autoCommit')
+			->with('testuser', VcsService::AUTO_COMMIT_DELETE, 10, 'a.txt', null);
+		$inserted = [];
+		$service = $this->folderRollbackService([], $inserted, $publisher);
+
+		$this->assertTrue($service->autoCommitDelete($this->tmpRepoPath, 'a.txt', 10, 'testuser')['success']);
+	}
+
+	public function testAutoCommitPublishesNothingWhenNothingWasStaged(): void {
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['a.txt' => "a\n"], 'first');
+
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->expects($this->never())->method($this->anything());
+		$inserted = [];
+		$service = $this->folderRollbackService([], $inserted, $publisher);
+
+		$this->assertFalse($service->autoCommitDelete($this->tmpRepoPath, 'a.txt', 10, 'testuser')['success']);
+	}
+
+	public function testRollbackToSnapshotPublishesAnActivityNamingTheSnapshotsLabel(): void {
+		$this->initFolderRollbackRepository();
+		$first = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$this->commitFiles(['a.txt' => "a2\n"], 'second');
+		$tags = [];
+		$this->labelCommit($first, 'v1 final', 'v1-final', $tags);
+
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->expects($this->once())->method('fileRollback')->with('testuser', 10, 'a.txt', 1, 'v1 final');
+		$service = $this->labelService([1 => $this->makeSnapshot(1, 'a.txt', $first, 10)], $tags, $publisher);
+
+		$result = $service->rollbackToSnapshot($this->tmpRepoPath, 'a.txt', 1, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+	}
+
+	public function testRollbackToSnapshotPublishesNothingWhenTheFileIsAlreadyThere(): void {
+		$this->initFolderRollbackRepository();
+		$first = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$tags = [];
+
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->expects($this->never())->method($this->anything());
+		$service = $this->labelService([1 => $this->makeSnapshot(1, 'a.txt', $first, 10)], $tags, $publisher);
+
+		$this->assertFalse($service->rollbackToSnapshot($this->tmpRepoPath, 'a.txt', 1, 'testuser')['success']);
+	}
+
+	public function testRollbackDirectoryPublishesOneActivityWithTheRestoredFileCount(): void {
+		$this->initFolderRollbackRepository();
+		$snapshots = $this->buildTwoCommitFolderHistory();
+		$inserted = [];
+
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->expects($this->once())->method('folderRollback')->with('testuser', 'docs', 2, 2, null);
+		$service = $this->folderRollbackService($snapshots, $inserted, $publisher);
+
+		$result = $service->rollbackDirectory($this->tmpRepoPath, 'docs', 2, 'testuser');
+
+		$this->assertTrue($result['success'], $result['message']);
+	}
+
+	public function testRollbackDirectoryPublishesNothingWhenTheFolderIsAlreadyThere(): void {
+		$this->initFolderRollbackRepository();
+		$snapshots = $this->buildTwoCommitFolderHistory();
+		$inserted = [];
+
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->expects($this->never())->method($this->anything());
+		$service = $this->folderRollbackService($snapshots, $inserted, $publisher);
+
+		// Snapshot 6 is the newest in docs/: the folder already looks like that.
+		$this->assertFalse($service->rollbackDirectory($this->tmpRepoPath, 'docs', 6, 'testuser')['success']);
+	}
+
+	public function testSnapshotLabelChangesPublishNameRenameAndRemoveActivities(): void {
+		$this->initFolderRollbackRepository();
+		$commit = $this->commitFiles(['a.txt' => "a\n"], 'first');
+		$tags = [];
+
+		$published = [];
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->method('labelSet')->willReturnCallback(static function (string $userId, string $label, ?string $previous, string $hash) use (&$published): void {
+			$published[] = ['set', $userId, $label, $previous, $hash];
+		});
+		$publisher->method('labelRemoved')->willReturnCallback(static function (string $userId, string $label, string $hash) use (&$published): void {
+			$published[] = ['removed', $userId, $label, $hash];
+		});
+		$service = $this->labelService([1 => $this->makeSnapshot(1, 'a.txt', $commit, 10)], $tags, $publisher);
+
+		$this->assertTrue($service->setSnapshotLabel($this->tmpRepoPath, 1, 'v1', 'testuser')['success']);
+		// Already named this: a no-op, so nothing is published.
+		$this->assertTrue($service->setSnapshotLabel($this->tmpRepoPath, 1, 'v1', 'testuser')['success']);
+		$this->assertTrue($service->setSnapshotLabel($this->tmpRepoPath, 1, 'v1 final', 'testuser')['success']);
+		$this->assertTrue($service->removeSnapshotLabel($this->tmpRepoPath, 1, 'testuser')['success']);
+		// No label left to remove.
+		$this->assertFalse($service->removeSnapshotLabel($this->tmpRepoPath, 1, 'testuser')['success']);
+
+		$this->assertSame([
+			['set', 'testuser', 'v1', null, $commit],
+			['set', 'testuser', 'v1 final', 'v1', $commit],
+			['removed', 'testuser', 'v1 final', $commit],
+		], $published);
+	}
+
+	public function testDeleteHistoryPublishesAnActivity(): void {
+		$this->initFolderRollbackRepository();
+		$this->commitFiles(['a.txt' => "a\n"], 'first');
+		$tags = [];
+
+		$publisher = $this->createMock(ActivityPublisher::class);
+		$publisher->expects($this->once())->method('historyDeleted')->with('testuser');
+		$service = $this->labelService([], $tags, $publisher);
+
+		$this->assertTrue($service->deleteHistory($this->tmpRepoPath, 'testuser')['success']);
 	}
 }

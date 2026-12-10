@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OCA\GitCloud\Service;
 
+use OCA\GitCloud\Activity\ActivityPublisher;
 use OCA\GitCloud\AppInfo\Application;
 use OCA\GitCloud\Db\Snapshot;
 use OCA\GitCloud\Db\SnapshotMapper;
@@ -32,6 +33,7 @@ class VcsService {
 	private ?IAppConfig $appConfig;
 	private ?IDateTimeZone $dateTimeZone;
 	private ?TagMapper $tagMapper;
+	private ?ActivityPublisher $activityPublisher;
 	private ?bool $gitAvailable = null;
 	/** @var Snapshot[] */
 	private array $snapshotCache = [];
@@ -148,14 +150,14 @@ class VcsService {
 	private const BINARY_SNIFF_LENGTH = 8000;
 
 	/**
-	 * $appManager, $appConfig, $dateTimeZone and $tagMapper are nullable/optional (rather than required) so every
+	 * $appManager, $appConfig, $dateTimeZone, $tagMapper and $activityPublisher are nullable/optional (rather than required) so every
 	 * existing direct `new VcsService(...)` call site - in tests, which don't care about
 	 * bundled-binary resolution or the configured git binary mode - keeps working
 	 * unchanged. Nextcloud's DI container still injects the real services for
 	 * production use regardless of the default, since it resolves constructor
 	 * parameters by type hint rather than by whether one is optional.
 	 */
-	public function __construct(LoggerInterface $logger, SnapshotMapper $snapshotMapper, ITimeFactory $timeFactory, ?IAppManager $appManager = null, ?IAppConfig $appConfig = null, ?IDateTimeZone $dateTimeZone = null, ?TagMapper $tagMapper = null) {
+	public function __construct(LoggerInterface $logger, SnapshotMapper $snapshotMapper, ITimeFactory $timeFactory, ?IAppManager $appManager = null, ?IAppConfig $appConfig = null, ?IDateTimeZone $dateTimeZone = null, ?TagMapper $tagMapper = null, ?ActivityPublisher $activityPublisher = null) {
 		$this->logger = $logger;
 		$this->snapshotMapper = $snapshotMapper;
 		$this->timeFactory = $timeFactory;
@@ -163,6 +165,7 @@ class VcsService {
 		$this->appConfig = $appConfig;
 		$this->dateTimeZone = $dateTimeZone;
 		$this->tagMapper = $tagMapper;
+		$this->activityPublisher = $activityPublisher;
 	}
 
 	/**
@@ -322,7 +325,8 @@ class VcsService {
 			return ['success' => false, 'message' => 'Repository path does not exist.'];
 		}
 
-		return $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $relativeFiles, $message, $userId): array {
+		$activity = null;
+		$result = $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $relativeFiles, $message, $userId, &$activity): array {
 			$initResult = $this->ensureRepository($repositoryPath);
 			if (!$initResult['success']) {
 				return ['success' => false, 'message' => $initResult['message'] ?? 'Failed to initialize repository.'];
@@ -338,7 +342,7 @@ class VcsService {
 
 			$stagedDiffResult = $this->runGit($repositoryPath, ['diff', '--cached', '--quiet']);
 			if ($stagedDiffResult['success']) {
-				return $this->recordSnapshotsForAlreadyCommittedFiles($repositoryPath, $relativeFiles, $message, $userId);
+				return $this->recordSnapshotsForAlreadyCommittedFiles($repositoryPath, $relativeFiles, $message, $userId, $activity);
 			}
 
 			$commitResult = $this->runGit($repositoryPath, ['commit', '-m', $message]);
@@ -359,11 +363,17 @@ class VcsService {
 			}
 
 			$this->logger->info(sprintf('Committed %d file(s) with message: "%s"', count($relativeFiles), $message));
+			$activity = static function (ActivityPublisher $publisher) use ($userId, $relativeFiles, $message, $commitHash): void {
+				$publisher->commit($userId, $relativeFiles, $message, $commitHash);
+			};
 			return [
 				'success' => true,
 				'message' => 'Successfully staged and committed changes.',
 			];
 		});
+
+		$this->publishActivity($activity);
+		return $result;
 	}
 
 	/**
@@ -380,9 +390,10 @@ class VcsService {
 	 * history for genuinely has nothing to commit, and keeps the original message.
 	 *
 	 * @param list<array{path: string, fileId: int}> $relativeFiles
+	 * @param (callable(ActivityPublisher): void)|null $activity Set to the activity to publish once the lock is released.
 	 * @return array{success: bool, message: string}
 	 */
-	private function recordSnapshotsForAlreadyCommittedFiles(string $repositoryPath, array $relativeFiles, string $message, string $userId): array {
+	private function recordSnapshotsForAlreadyCommittedFiles(string $repositoryPath, array $relativeFiles, string $message, string $userId, ?callable &$activity): array {
 		$noChanges = ['success' => false, 'message' => 'No changes to commit for the selected file(s).'];
 
 		$withoutHistory = array_values(array_filter(
@@ -406,7 +417,7 @@ class VcsService {
 			return $noChanges;
 		}
 
-		$recorded = 0;
+		$recorded = [];
 		foreach ($withoutHistory as $file) {
 			if (!isset($trackedByGit[$file['path']])) {
 				continue;
@@ -414,19 +425,23 @@ class VcsService {
 
 			// No parent: by definition these files have no GitCloud history to chain to.
 			$this->createSnapshotRecord($userId, $file['path'], $commitHash, $message, null, 'committed', $file['fileId']);
-			$recorded++;
+			$recorded[] = $file;
 		}
 
-		if ($recorded === 0) {
+		if ($recorded === []) {
 			return $noChanges;
 		}
 
-		$this->logger->info(sprintf('Re-linked %d already-committed file(s) to GitCloud history for user %s', $recorded, $userId));
+		$activity = static function (ActivityPublisher $publisher) use ($userId, $recorded, $message, $commitHash): void {
+			$publisher->commit($userId, $recorded, $message, $commitHash);
+		};
+
+		$this->logger->info(sprintf('Re-linked %d already-committed file(s) to GitCloud history for user %s', count($recorded), $userId));
 		return [
 			'success' => true,
 			'message' => sprintf(
 				'No file content had changed, so nothing new was committed. GitCloud is tracking %d file(s) again from their most recent commit.',
-				$recorded,
+				count($recorded),
 			),
 		];
 	}
@@ -580,7 +595,8 @@ class VcsService {
 			return ['success' => false, 'message' => 'Repository has not been initialized yet.'];
 		}
 
-		return $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $changeKind, $stagePaths, $commitMessage, $snapshotFilePath, $snapshotStatus, $fileId, $userId, $successMessage): array {
+		$activity = null;
+		$result = $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $changeKind, $stagePaths, $commitMessage, $snapshotFilePath, $snapshotStatus, $fileId, $userId, $successMessage, &$activity): array {
 			[$stageFailure, $nothingStaged, $commitFailure] = match ($changeKind) {
 				self::AUTO_COMMIT_DELETE => ['Failed to stage deletion', 'Nothing to auto-commit for the deleted file.', 'Failed to auto-commit deletion'],
 				self::AUTO_COMMIT_RENAME => ['Failed to stage rename', 'Nothing to auto-commit for the renamed file.', 'Failed to auto-commit rename'],
@@ -610,8 +626,16 @@ class VcsService {
 			$this->createSnapshotRecord($userId, $snapshotFilePath, $commitHash, $commitMessage, $parentSnapshot?->getId(), $snapshotStatus, $fileId);
 
 			$this->logger->info($successMessage);
+			// A rename stages the old path first and the new one second.
+			$oldPath = $changeKind === self::AUTO_COMMIT_RENAME ? $stagePaths[0] : null;
+			$activity = static function (ActivityPublisher $publisher) use ($userId, $changeKind, $fileId, $snapshotFilePath, $oldPath): void {
+				$publisher->autoCommit($userId, $changeKind, $fileId, $snapshotFilePath, $oldPath);
+			};
 			return ['success' => true, 'message' => $successMessage . '.'];
 		});
+
+		$this->publishActivity($activity);
+		return $result;
 	}
 
 	/**
@@ -1026,7 +1050,8 @@ class VcsService {
 			return ['success' => false, 'message' => 'Snapshot has no associated commit to restore.'];
 		}
 
-		return $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $relativeFilePath, $snapshotId, $userId, $snapshot, $commitHash): array {
+		$activity = null;
+		$result = $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $relativeFilePath, $snapshotId, $userId, $snapshot, $commitHash, &$activity): array {
 			$checkoutResult = $this->runGit($repositoryPath, ['checkout', $commitHash, '--', $this->literalPathspec($relativeFilePath)]);
 			if (!$checkoutResult['success']) {
 				$this->logger->warning(sprintf('git checkout failed during rollback: %s', $checkoutResult['output']));
@@ -1044,7 +1069,8 @@ class VcsService {
 				return ['success' => false, 'message' => 'File is already at the selected snapshot.'];
 			}
 
-			$message = sprintf('Roll back %s to snapshot #%d', $relativeFilePath, $snapshotId) . $this->labelSuffix($userId, $commitHash);
+			$targetLabel = $this->labelFor($userId, $commitHash);
+			$message = sprintf('Roll back %s to snapshot #%d', $relativeFilePath, $snapshotId) . $this->labelSuffix($targetLabel);
 			$commitResult = $this->runGit($repositoryPath, ['commit', '-m', $message]);
 			if (!$commitResult['success']) {
 				$this->logger->info(sprintf('git commit did not succeed during rollback: %s', $commitResult['output']));
@@ -1068,11 +1094,17 @@ class VcsService {
 			$this->createSnapshotRecord($userId, $relativeFilePath, $newCommitHash, $message, $parentSnapshot?->getId(), 'rolled_back', $fileId);
 
 			$this->logger->info(sprintf('Rolled back %s to snapshot #%d', $relativeFilePath, $snapshotId));
+			$activity = static function (ActivityPublisher $publisher) use ($userId, $fileId, $relativeFilePath, $snapshotId, $targetLabel): void {
+				$publisher->fileRollback($userId, $fileId, $relativeFilePath, $snapshotId, $targetLabel);
+			};
 			return [
 				'success' => true,
 				'message' => sprintf('Successfully rolled back %s to the selected snapshot.', $relativeFilePath),
 			];
 		});
+
+		$this->publishActivity($activity);
+		return $result;
 	}
 
 	/**
@@ -1106,7 +1138,8 @@ class VcsService {
 			return $commitHash;
 		}
 
-		return $this->withRepositoryLock($repositoryPath, function () use ($tagMapper, $repositoryPath, $label, $commitHash, $userId): array {
+		$activity = null;
+		$result = $this->withRepositoryLock($repositoryPath, function () use ($tagMapper, $repositoryPath, $label, $commitHash, $userId, &$activity): array {
 			$tagName = $this->labelTagName($repositoryPath, $label);
 			if ($tagName === null) {
 				return ['success' => false, 'message' => 'A label needs at least one letter or number.'];
@@ -1132,6 +1165,7 @@ class VcsService {
 			}
 
 			$previousTagName = $existing?->getTagName();
+			$previousLabel = $existing?->getLabel();
 			try {
 				if ($existing !== null) {
 					$existing->setLabel($label);
@@ -1159,6 +1193,9 @@ class VcsService {
 			}
 
 			$this->logger->info(sprintf('Named commit %s "%s" (tag %s)', $commitHash, $label, $tagName));
+			$activity = static function (ActivityPublisher $publisher) use ($userId, $label, $previousLabel, $commitHash): void {
+				$publisher->labelSet($userId, $label, $previousLabel, $commitHash);
+			};
 			return [
 				'success' => true,
 				'message' => sprintf('Named this snapshot "%s".', $label),
@@ -1166,6 +1203,9 @@ class VcsService {
 				'tagName' => $tagName,
 			];
 		});
+
+		$this->publishActivity($activity);
+		return $result;
 	}
 
 	/**
@@ -1184,7 +1224,8 @@ class VcsService {
 			return $commitHash;
 		}
 
-		return $this->withRepositoryLock($repositoryPath, function () use ($tagMapper, $repositoryPath, $commitHash, $userId): array {
+		$activity = null;
+		$result = $this->withRepositoryLock($repositoryPath, function () use ($tagMapper, $repositoryPath, $commitHash, $userId, &$activity): array {
 			$existing = $tagMapper->findForCommit($userId, $commitHash);
 			if ($existing === null) {
 				return ['success' => false, 'message' => 'This snapshot has no label.'];
@@ -1197,8 +1238,15 @@ class VcsService {
 			$tagMapper->delete($existing);
 
 			$this->logger->info(sprintf('Removed the label "%s" from commit %s', $existing->getLabel(), $commitHash));
-			return ['success' => true, 'message' => sprintf('Removed the label "%s".', $existing->getLabel())];
+			$removedLabel = $existing->getLabel();
+			$activity = static function (ActivityPublisher $publisher) use ($userId, $removedLabel, $commitHash): void {
+				$publisher->labelRemoved($userId, $removedLabel, $commitHash);
+			};
+			return ['success' => true, 'message' => sprintf('Removed the label "%s".', $removedLabel)];
 		});
+
+		$this->publishActivity($activity);
+		return $result;
 	}
 
 	/**
@@ -1287,15 +1335,32 @@ class VcsService {
 	}
 
 	/**
-	 * ' ("<label>")' when $commitHash has a label, for rollback commit messages.
+	 * The label of $commitHash, or null if it has none.
 	 */
-	private function labelSuffix(string $userId, string $commitHash): string {
+	private function labelFor(string $userId, string $commitHash): ?string {
 		if ($this->tagMapper === null || !$this->isCommitHash(trim($commitHash))) {
-			return '';
+			return null;
 		}
-		$tag = $this->tagMapper->findForCommit($userId, trim($commitHash));
 
-		return $tag === null ? '' : sprintf(' ("%s")', $tag->getLabel());
+		return $this->tagMapper->findForCommit($userId, trim($commitHash))?->getLabel();
+	}
+
+	/**
+	 * ' ("<label>")' for a labelled commit, for rollback commit messages.
+	 */
+	private function labelSuffix(?string $label): string {
+		return $label === null ? '' : sprintf(' ("%s")', $label);
+	}
+
+	/**
+	 * Publishes the activity an operation set, if it set one. Called after the repository
+	 * lock is released, so the lock isn't held while the Activity app writes its rows.
+	 * @param (callable(ActivityPublisher): void)|null $activity
+	 */
+	private function publishActivity(?callable $activity): void {
+		if ($activity !== null && $this->activityPublisher !== null) {
+			$activity($this->activityPublisher);
+		}
 	}
 
 	/**
@@ -1383,9 +1448,11 @@ class VcsService {
 		}
 
 		$label = $this->directoryLabel($directory);
-		$labelSuffix = $this->labelSuffix($userId, $plan['anchorCommitHash']);
+		$anchorLabel = $this->labelFor($userId, $plan['anchorCommitHash']);
+		$labelSuffix = $this->labelSuffix($anchorLabel);
 
-		return $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $plan, $label, $labelSuffix, $snapshotId, $userId): array {
+		$activity = null;
+		$result = $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $directory, $plan, $label, $anchorLabel, $labelSuffix, $snapshotId, $userId, &$activity): array {
 			foreach ($plan['groups'] as $commitHash => $paths) {
 				$checkoutResult = $this->runGit($repositoryPath, array_merge(['checkout', (string)$commitHash, '--'], $this->literalPathspecs($paths)));
 				if (!$checkoutResult['success']) {
@@ -1436,6 +1503,10 @@ class VcsService {
 			}
 
 			$this->logger->info(sprintf('Rolled back %d file(s) in %s to snapshot #%d', count($restoredPaths), $label, $snapshotId));
+			$restoredCount = count($restoredPaths);
+			$activity = static function (ActivityPublisher $publisher) use ($userId, $directory, $restoredCount, $snapshotId, $anchorLabel): void {
+				$publisher->folderRollback($userId, $directory, $restoredCount, $snapshotId, $anchorLabel);
+			};
 
 			$resultMessage = sprintf('Rolled back %d file(s) in %s to the selected point in time.', count($restoredPaths), $label);
 			if ($plan['skippedRenamed'] !== []) {
@@ -1449,6 +1520,9 @@ class VcsService {
 				'skippedRenamed' => $plan['skippedRenamed'],
 			];
 		});
+
+		$this->publishActivity($activity);
+		return $result;
 	}
 
 	/**
@@ -2201,7 +2275,8 @@ class VcsService {
 			return ['success' => false, 'message' => 'Repository path does not exist.'];
 		}
 
-		return $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $userId): array {
+		$activity = null;
+		$result = $this->withRepositoryLock($repositoryPath, function () use ($repositoryPath, $userId, &$activity): array {
 			if ($this->hasRepository($repositoryPath)) {
 				$gitDirectory = $this->resolveGitDirectory($repositoryPath);
 
@@ -2243,8 +2318,14 @@ class VcsService {
 			$this->invalidateSnapshotCache();
 
 			$this->logger->info(sprintf('Deleted all Git history for user %s', $userId));
+			$activity = static function (ActivityPublisher $publisher) use ($userId): void {
+				$publisher->historyDeleted($userId);
+			};
 			return ['success' => true, 'message' => 'All commit history has been permanently deleted.'];
 		});
+
+		$this->publishActivity($activity);
+		return $result;
 	}
 
 	/**
