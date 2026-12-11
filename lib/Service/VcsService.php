@@ -229,6 +229,29 @@ class VcsService {
 	}
 
 	/**
+	 * The start of every git argv: the binary resolveGitBinary() picked, or false if none.
+	 * The bundled static binary also gets `--exec-path` set to its own directory. Some
+	 * built-ins start another git process - `repack` runs `pack-objects`, `commit` runs
+	 * auto-maintenance - and git finds that one through its exec path, then PATH. The
+	 * static build's compiled-in exec path doesn't exist at runtime, and the bundled
+	 * binary is never on PATH, so without this those commands fail where there is no
+	 * system git (Nextcloud AIO), and quietly run the system git where there is one.
+	 * @return list<string>|false
+	 */
+	private function gitCommand(): array|false {
+		$gitBinary = $this->resolveGitBinary();
+		if ($gitBinary === false) {
+			return false;
+		}
+
+		if ($gitBinary === 'git') {
+			return ['git'];
+		}
+
+		return [$gitBinary, '--exec-path=' . dirname($gitBinary)];
+	}
+
+	/**
 	 * Reads the admin-configured git binary mode, defaulting to "auto" both when unset
 	 * and when no IAppConfig was injected at all (the same nullable-for-tests pattern
 	 * as $appManager - see the constructor's docblock).
@@ -836,8 +859,8 @@ class VcsService {
 	 * @return array{success: bool, output: string, stdout?: string}
 	 */
 	public function runGit(string $cwd, array $args): array {
-		$gitBinary = $this->resolveGitBinary();
-		if ($gitBinary === false) {
+		$git = $this->gitCommand();
+		if ($git === false) {
 			$message = $this->gitUnavailableMessage();
 			$this->logger->error('Cannot run git command: ' . $message);
 			return ['success' => false, 'output' => $message];
@@ -883,31 +906,31 @@ class VcsService {
 		// leading status-code column can itself be a space (e.g. " M" for "modified,
 		// not staged"), which a full trim() would silently eat from the very first
 		// line of output.
-		return ProcessRunner::run(array_merge([$gitBinary], $this->gitLocationArgs($cwd), $args), $cwd);
+		return ProcessRunner::run(array_merge($git, $this->gitLocationArgs($cwd), $args), $cwd);
 	}
 
 	/**
 	 * Runs a git config get command directly via proc_open (used during identity setup).
 	 */
 	public function runGitConfigGet(string $key, string $cwd): array {
-		$gitBinary = $this->resolveGitBinary();
-		if ($gitBinary === false) {
+		$git = $this->gitCommand();
+		if ($git === false) {
 			return ['success' => false, 'output' => $this->gitUnavailableMessage()];
 		}
 
-		return ProcessRunner::run(array_merge([$gitBinary], $this->gitLocationArgs($cwd), ['config', '--get', $key]), $cwd);
+		return ProcessRunner::run(array_merge($git, $this->gitLocationArgs($cwd), ['config', '--get', $key]), $cwd);
 	}
 
 	/**
 	 * Runs a git config set command directly via proc_open (used during identity setup).
 	 */
 	public function runGitConfigSet(string $key, string $value, string $cwd): array {
-		$gitBinary = $this->resolveGitBinary();
-		if ($gitBinary === false) {
+		$git = $this->gitCommand();
+		if ($git === false) {
 			return ['success' => false, 'output' => $this->gitUnavailableMessage()];
 		}
 
-		return ProcessRunner::run(array_merge([$gitBinary], $this->gitLocationArgs($cwd), ['config', $key, $value]), $cwd);
+		return ProcessRunner::run(array_merge($git, $this->gitLocationArgs($cwd), ['config', $key, $value]), $cwd);
 	}
 
 	/**
@@ -2469,12 +2492,12 @@ class VcsService {
 			return ['success' => false, 'message' => sprintf('This folder has too much history to export (more than %d commits).', self::MAX_EXPORT_COMMITS)];
 		}
 
-		$gitBinary = $this->resolveGitBinary();
-		if ($gitBinary === false) {
+		$git = $this->gitCommand();
+		if ($git === false) {
 			return ['success' => false, 'message' => $this->gitUnavailableMessage()];
 		}
 
-		$init = ProcessRunner::run([$gitBinary, 'init', '-q', $exportRepository], $workDirectory);
+		$init = ProcessRunner::run(array_merge($git, ['init', '-q', $exportRepository]), $workDirectory);
 		$exportGitDirectory = $exportRepository . '/.git';
 		$objectInfoDirectory = $exportGitDirectory . '/objects/info';
 		if (!$init['success'] || (!is_dir($objectInfoDirectory) && !@mkdir($objectInfoDirectory, 0700, true))) {
@@ -2691,8 +2714,8 @@ class VcsService {
 	 * @return array{success: bool, output: string, stdout?: string}
 	 */
 	private function runGitIn(string $gitDirectory, ?string $workTree, array $args): array {
-		$gitBinary = $this->resolveGitBinary();
-		if ($gitBinary === false) {
+		$git = $this->gitCommand();
+		if ($git === false) {
 			return ['success' => false, 'output' => $this->gitUnavailableMessage()];
 		}
 
@@ -2701,7 +2724,7 @@ class VcsService {
 			$location[] = '--work-tree=' . $workTree;
 		}
 
-		return ProcessRunner::run(array_merge([$gitBinary], $location, $args), $workTree ?? $gitDirectory);
+		return ProcessRunner::run(array_merge($git, $location, $args), $workTree ?? $gitDirectory);
 	}
 
 	/**

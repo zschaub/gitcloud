@@ -1265,6 +1265,43 @@ final class VcsServiceTest extends TestCase {
 		$this->assertStringContainsString('BUNDLED_GIT_MARKER', $result['output']);
 	}
 
+	public function testRunGitPointsTheBundledBinarysExecPathAtItsOwnDirectory(): void {
+		$this->tmpRepoPath = $this->createWorkingTree();
+
+		// A fake bundled git that prints its arguments, one per line.
+		$appPath = $this->createFakeBundledGitBinary('unused');
+		$binDir = $appPath . '/bin/' . $this->currentBundledArchDir();
+		file_put_contents($binDir . '/git', "#!/bin/sh\nprintf '%s\\n' \"\$@\"\n");
+
+		$appManager = $this->createMock(IAppManager::class);
+		$appManager->method('getAppPath')->with('gitcloud')->willReturn($appPath);
+
+		$service = new VcsService($this->createMock(LoggerInterface::class), $this->createMock(SnapshotMapper::class), $this->createMock(ITimeFactory::class), $appManager);
+
+		$result = $service->runGit($this->tmpRepoPath, ['--version']);
+
+		$this->assertTrue($result['success']);
+		$this->assertSame(['--exec-path=' . $binDir, '--version'], explode("\n", $result['output']));
+	}
+
+	public function testRunGitPassesNoExecPathToSystemGit(): void {
+		$this->tmpRepoPath = $this->createWorkingTree();
+
+		$appPath = $this->createFakeBundledGitBinary('BUNDLED_GIT_MARKER');
+		$appManager = $this->createMock(IAppManager::class);
+		$appManager->method('getAppPath')->with('gitcloud')->willReturn($appPath);
+
+		$service = new VcsService($this->createMock(LoggerInterface::class), $this->createMock(SnapshotMapper::class), $this->createMock(ITimeFactory::class), $appManager, $this->createAppConfigWithGitBinaryMode('system'));
+
+		// System git keeps its own exec path: `git --exec-path` prints it, and it is
+		// never the bundled binary's directory.
+		$result = $service->runGit($this->tmpRepoPath, ['--exec-path']);
+
+		$this->assertTrue($result['success']);
+		$this->assertNotSame('', $result['output']);
+		$this->assertStringNotContainsString($appPath, $result['output']);
+	}
+
 	public function testRunGitFallsBackToSystemGitWhenBundledBinaryDoesNotExist(): void {
 		$this->tmpRepoPath = $this->createWorkingTree();
 
@@ -2795,7 +2832,17 @@ final class VcsServiceTest extends TestCase {
 		$appManager->method('getAppPath')->with('gitcloud')->willReturn($appPath);
 		$service = $this->exportService($appManager, $this->createAppConfigWithGitBinaryMode('static'), null, $this->inMemoryTagMapper($tags));
 
-		$result = $service->exportDirectoryWithHistory($this->tmpRepoPath, 'Docs', 'testuser');
+		// No git on PATH while the export runs, as on Nextcloud AIO. Built-ins that start
+		// another git process (repack runs pack-objects) look for it on PATH after the
+		// exec path, so a system git here would quietly stand in for the bundled one.
+		// Restored before the checks below, which use the system git.
+		$originalPath = getenv('PATH');
+		putenv('PATH=' . sys_get_temp_dir() . '/gitcloud-test-no-git-' . uniqid());
+		try {
+			$result = $service->exportDirectoryWithHistory($this->tmpRepoPath, 'Docs', 'testuser');
+		} finally {
+			putenv($originalPath === false ? 'PATH' : 'PATH=' . $originalPath);
+		}
 
 		$this->assertTrue($result['success'], $result['message']);
 		$exported = $this->extractExport($result['path']) . '/Docs';
