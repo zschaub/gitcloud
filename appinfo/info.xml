@@ -16,6 +16,8 @@
 - **A dashboard** lists every folder you track, with a per-file status: Modified, Unchanged, Uncommitted or Deleted.
 - **History and rollback** per file, with a diff of every snapshot and of exactly what a rollback will change, from the dashboard or the Files app's sidebar.
 - **Folder rollback** restores a whole folder to how it looked at an earlier moment, in one step.
+- **Named snapshots**: give any snapshot a name such as "v1 final", stored as a Git tag.
+- **Download with history** saves a folder as a zip that opens as an ordinary Git project, holding only that folder's history.
 - **Automatic tracking**: deleting, renaming, moving or restoring a tracked file from the trash is committed for you.
 - **Activity stream**: commits, rollbacks and snapshot names show in Nextcloud's Activity app and in each file's Activity tab.
 - **Ignore patterns** keep lock files and temp files out, with an admin list and a per-user list.

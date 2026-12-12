@@ -8,7 +8,7 @@ GitCloud is in beta. Only the latest release gets security fixes. A fix ships as
 
 | Version | Supported |
 | --- | --- |
-| Latest 0.3.x release | Yes |
+| Latest release | Yes |
 | Anything older | No |
 
 ## Reporting a vulnerability
