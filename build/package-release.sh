@@ -71,6 +71,7 @@ tarball="gitcloud-$VERSION.tar.gz"
 	echo
 	echo "**Install:** download \`$tarball\`, extract it into your Nextcloud \`apps/\` (or \`custom_apps/\`)"
 	echo "directory, and enable GitCloud. See the [README](https://github.com/zschaub/gitcloud#installation)."
+	echo "Don't use GitHub's *Source code* downloads below: they aren't built and won't run as an app."
 	echo "To try it in a throwaway Docker container instead, run [\`quickstart.sh\`](https://github.com/zschaub/gitcloud#try-it-with-docker)."
 	echo
 	echo "$section"

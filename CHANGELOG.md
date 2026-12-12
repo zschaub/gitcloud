@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
+Two new Phase 4 features: named snapshots, and GitCloud entries in Nextcloud's Activity stream. Any snapshot can be given a name such as "v1 final", stored as a real Git tag and kept in **Download with history** exports. Commits, auto-commits, rollbacks, snapshot names and history deletion now show in the Activity app and in each file's Activity tab. The bundled static git moves to 2.56.1, a security release, and **Download with history** now works with the bundled git on servers that have no system git, such as Nextcloud AIO. If you use the bundled git, download it again after upgrading (see **Changed**). It is a minor version bump because of the new features.
+
 ### Added
 
 - **Named snapshots** (Phase 4 "Named snapshots / tags"). Any snapshot can be given a name such as "v1 final", which is shown as a badge in a file's History (dashboard drawer and Files sidebar tab) and in the folder rollback timeline.
